@@ -543,5 +543,21 @@ class P2PTopologyResolverTest(unittest.TestCase):
             self.resolve(world_size=3, rank=0, hca_names=None, peer_hca_names={1: ("a",), 2: ("b", "c")})
 
 
+class VllmAdapterContractTest(unittest.TestCase):
+    def test_oneshot_allreduce_declares_registers_graph_buffers_false(self):
+        path = ROOT / "sparknet" / "integration" / "vllm" / "roce_all_reduce.py"
+        tree = ast.parse(path.read_text())
+        cls = next(
+            n for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "SparknetOneShotAllReduce"
+        )
+        attrs = {}
+        for stmt in cls.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                if isinstance(stmt.value, ast.Constant):
+                    attrs[stmt.targets[0].id] = stmt.value.value
+        self.assertIs(attrs.get("registers_graph_buffers"), False)
+
+
 if __name__ == "__main__":
     unittest.main()
