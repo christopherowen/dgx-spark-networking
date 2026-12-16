@@ -2767,8 +2767,8 @@ void roce_p2p_destroy(roce_p2p_ctx_t *c) {
 
 #define ROCE_MESH_ABI_VERSION 1u
 #define ROCE_MESH_WORLD 4
-#define ROCE_MESH_RELAY_SLOTS 64u
-#define ROCE_MESH_RELAY_CHUNK (64u * 1024u)
+#define ROCE_MESH_RELAY_SLOTS 32u
+#define ROCE_MESH_RELAY_CHUNK (128u * 1024u)
 #define ROCE_MESH_CTRL_SLOTS 64u
 #define ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
@@ -3504,7 +3504,7 @@ static void *mesh_relay_main(void *arg) {
             }
             uint64_t done = fwd_done_seq[s];
             uint64_t sent = last_credit_sent[s];
-            if (done > sent && (done - sent >= 8u || done == rx_seq[s] - 1u)) {
+            if (done > sent && (done - sent >= 4u || done == rx_seq[s] - 1u)) {
                 int in_dir = s ^ 1;
                 int in_peer = m->dir_peer[in_dir];
                 uint64_t cval = done;

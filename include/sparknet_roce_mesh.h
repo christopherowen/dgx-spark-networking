@@ -9,13 +9,13 @@ extern "C" {
 #endif
 
 /* Direct-MR 4-node RoCE mesh with 1-hop direct neighbor RDMA, 2-hop cut-through
- * 64 KiB pipelined dual-path relay for switchless tp4-ring (ring4=1), switched
+ * 128 KiB pipelined dual-path relay for switchless tp4-ring (ring4=1), switched
  * K4 direct mode (ring4=0), and an RDMA control broadcast channel (rank 0 -> 1..3).
  */
 #define SPARKNET_ROCE_MESH_ABI_VERSION 1
 #define SPARKNET_ROCE_MESH_WORLD 4
-#define SPARKNET_ROCE_MESH_RELAY_SLOTS 64
-#define SPARKNET_ROCE_MESH_RELAY_CHUNK (64u * 1024u)
+#define SPARKNET_ROCE_MESH_RELAY_SLOTS 32
+#define SPARKNET_ROCE_MESH_RELAY_CHUNK (128u * 1024u)
 #define SPARKNET_ROCE_MESH_CTRL_SLOTS 64
 #define SPARKNET_ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define SPARKNET_ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
