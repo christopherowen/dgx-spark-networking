@@ -1202,6 +1202,10 @@ static void mesh_run_test(int is_ring4) {
 
     for (int r = 0; r < 4; r++) {
         assert(!roce_mesh_failed(mesh_ranks[r]));
+        roce_mesh_stop(mesh_ranks[r]);
+    }
+    for (int k = 0; k < 256; k++) mesh_progress(is_ring4);
+    for (int r = 0; r < 4; r++) {
         roce_mesh_destroy(mesh_ranks[r]);
         mesh_ranks[r] = NULL;
         free(slabs[r]);
