@@ -9,13 +9,13 @@ extern "C" {
 #endif
 
 /* Direct-MR 4-node RoCE mesh with 1-hop direct neighbor RDMA, 2-hop cut-through
- * 512 KiB pipelined dual-path relay for switchless tp4-ring (ring4=1), switched
+ * 128 KiB pipelined dual-path relay for switchless tp4-ring (ring4=1), switched
  * K4 direct mode (ring4=0), and an RDMA control broadcast channel (rank 0 -> 1..3).
  */
 #define SPARKNET_ROCE_MESH_ABI_VERSION 1
 #define SPARKNET_ROCE_MESH_WORLD 4
-#define SPARKNET_ROCE_MESH_RELAY_SLOTS 16
-#define SPARKNET_ROCE_MESH_RELAY_CHUNK (512u * 1024u)
+#define SPARKNET_ROCE_MESH_RELAY_SLOTS 32
+#define SPARKNET_ROCE_MESH_RELAY_CHUNK (128u * 1024u)
 #define SPARKNET_ROCE_MESH_CTRL_SLOTS 64
 #define SPARKNET_ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define SPARKNET_ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
@@ -31,9 +31,10 @@ int roce_mesh_blob_size(void);
  * gid_networks / gid_prefixes: per-HCA IPv4 subnet filter for RoCE v2 GID lookup
  *   (host byte order network + prefix length; 0/0 matches any single IPv4 RoCE v2 GID).
  * route_hca: flat [world * n_stripes] local HCA index for each peer and rail
- *   (-1 / 0xff for self or ring4 opposite peer). For ring4=1, n_stripes=1 and
- *   route_hca[cw] / route_hca[ccw] give the direct neighbor HCAs. For ring4=0,
- *   n_stripes is 1 or 2 and route_hca[peer * n_stripes + rail] gives each rail's HCA.
+ *   (-1 / 0xff for self or ring4 opposite peer). n_stripes is 1 or 2; for
+ *   ring4=1 with n_stripes=2 (dual-PCIe-lane ConnectX-7 ports), direct rail 0
+ *   and relay hop-1 use lane 0 while direct rail 1 and relay hop-2 use lane 1,
+ *   saturating both 100G PCIe lanes (200 Gb/s per neighbor, 400 Gb/s per node).
  * out_blob: receives this rank's exchange blob (roce_mesh_blob_size() bytes).
  */
 roce_mesh_t *roce_mesh_create(

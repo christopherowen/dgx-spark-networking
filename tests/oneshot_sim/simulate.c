@@ -47,10 +47,9 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
                                t->dest + t->bytes <= d->aux_buf + d->aux_bytes);
             assert(dest_in_slab || dest_in_aux);
             if (dest_in_slab) {
-                assert(wr->wr.rdma.rkey == c->peer_slab_rkey[qp->dest][0] ||
-                       wr->wr.rdma.rkey == c->peer_slab_rkey[qp->dest][1]);
+                assert(wr->wr.rdma.rkey == c->peer_slab_rkey[qp->dest][qp->hca & 1]);
             } else {
-                assert(wr->wr.rdma.rkey == c->peer_aux_rkey[qp->dest]);
+                assert(wr->wr.rdma.rkey == c->peer_aux_rkey[qp->dest][qp->hca & 1]);
             }
             t->inline_data = !!(wr->send_flags & IBV_SEND_INLINE);
             t->is_flag = (wr->next == NULL);
@@ -943,8 +942,8 @@ static void mesh_run_test(int is_ring4) {
         m->rank = r;
         m->world = 4;
         m->ring4 = is_ring4;
-        m->n_hca = 2;
-        m->n_stripes = is_ring4 ? 1 : 2;
+        m->n_hca = is_ring4 ? 4 : 2;
+        m->n_stripes = 2;
         m->slab_ptr = slabs[r];
         m->slab_bytes = slab_sz;
         m->dir_peer[0] = (r + 1) & 3;
@@ -954,7 +953,8 @@ static void mesh_run_test(int is_ring4) {
         m->ctrl_fwd_off = m->ctrl_tx_off + 3u * ROCE_MESH_CTRL_SLOT_BYTES;
         size_t off = m->ctrl_fwd_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
         if (is_ring4) {
-            m->relay_desc_off = off; off += 4096u;
+            size_t desc_bytes = (2u * (size_t)ROCE_MESH_RELAY_SLOTS * sizeof(roce_mesh_relay_desc_t) + 4095u) & ~(size_t)4095u;
+            m->relay_desc_off = off; off += desc_bytes;
             m->relay_credit_off = off; off += 4096u;
             m->relay_data_off = off;
             off += 2u * (size_t)ROCE_MESH_RELAY_SLOTS * ROCE_MESH_RELAY_CHUNK;
@@ -972,9 +972,9 @@ static void mesh_run_test(int is_ring4) {
         blobs[r].slab_bytes = m->slab_bytes;
         blobs[r].aux_addr = (uint64_t)(uintptr_t)m->aux_buf;
         blobs[r].aux_bytes = m->aux_bytes;
-        blobs[r].n_hca = 2;
+        blobs[r].n_hca = (uint8_t)m->n_hca;
         blobs[r].n_stripes = (uint8_t)m->n_stripes;
-        for (int h = 0; h < 2; h++) {
+        for (int h = 0; h < m->n_hca; h++) {
             m->hca[h].slab_mr = calloc(1, sizeof(struct ibv_mr));
             m->hca[h].aux_mr = calloc(1, sizeof(struct ibv_mr));
             m->hca[h].slab_mr->lkey = m->hca[h].slab_mr->rkey = (uint32_t)(500 + r * 8 + h);
@@ -990,27 +990,30 @@ static void mesh_run_test(int is_ring4) {
         if (is_ring4) {
             for (int dir = 0; dir < 2; dir++) {
                 int nb = m->dir_peer[dir];
-                m->dir_hca[dir] = dir;
-                blobs[r].dir_hca[dir] = (uint8_t)dir;
                 for (int rl = 0; rl < 2; rl++) {
+                    int h = dir * 2 + rl;
+                    m->dir_hca[dir][rl] = h;
+                    blobs[r].dir_hca[dir][rl] = (uint8_t)h;
                     m->dir_direct_cq[dir][rl] = calloc(1, sizeof(struct ibv_cq));
                     struct ibv_qp *q = m->dir_direct_qp[dir][rl] = calloc(1, sizeof(*q));
-                    q->source = r; q->dest = nb; q->hca = dir; q->cq = m->dir_direct_cq[dir][rl]; q->qp_num = qpn++;
+                    q->source = r; q->dest = nb; q->hca = h; q->cq = m->dir_direct_cq[dir][rl]; q->qp_num = qpn++;
                     blobs[r].dir_direct_qpn[dir][rl] = q->qp_num;
                 }
+                int h0 = m->dir_hca[dir][0];
+                int h1 = m->dir_hca[dir][1];
                 m->dir_relay_hop1_cq[dir] = calloc(1, sizeof(struct ibv_cq));
                 struct ibv_qp *q1 = m->dir_relay_hop1_qp[dir] = calloc(1, sizeof(*q1));
-                q1->source = r; q1->dest = nb; q1->hca = dir; q1->cq = m->dir_relay_hop1_cq[dir]; q1->qp_num = qpn++;
+                q1->source = r; q1->dest = nb; q1->hca = h0; q1->cq = m->dir_relay_hop1_cq[dir]; q1->qp_num = qpn++;
                 blobs[r].dir_relay_hop1_qpn[dir] = q1->qp_num;
 
                 m->dir_relay_hop2_cq[dir] = calloc(1, sizeof(struct ibv_cq));
                 struct ibv_qp *q2 = m->dir_relay_hop2_qp[dir] = calloc(1, sizeof(*q2));
-                q2->source = r; q2->dest = nb; q2->hca = dir; q2->cq = m->dir_relay_hop2_cq[dir]; q2->qp_num = qpn++;
+                q2->source = r; q2->dest = nb; q2->hca = h1; q2->cq = m->dir_relay_hop2_cq[dir]; q2->qp_num = qpn++;
                 blobs[r].dir_relay_hop2_qpn[dir] = q2->qp_num;
 
                 m->dir_ctrl_cq[dir] = calloc(1, sizeof(struct ibv_cq));
                 struct ibv_qp *qc = m->dir_ctrl_qp[dir] = calloc(1, sizeof(*qc));
-                qc->source = r; qc->dest = nb; qc->hca = dir; qc->cq = m->dir_ctrl_cq[dir]; qc->qp_num = qpn++;
+                qc->source = r; qc->dest = nb; qc->hca = h0; qc->cq = m->dir_ctrl_cq[dir]; qc->qp_num = qpn++;
                 blobs[r].dir_ctrl_qpn[dir] = qc->qp_num;
             }
         } else {

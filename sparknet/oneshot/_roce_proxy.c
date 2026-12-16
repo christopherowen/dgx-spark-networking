@@ -2767,8 +2767,8 @@ void roce_p2p_destroy(roce_p2p_ctx_t *c) {
 
 #define ROCE_MESH_ABI_VERSION 1u
 #define ROCE_MESH_WORLD 4
-#define ROCE_MESH_RELAY_SLOTS 16u
-#define ROCE_MESH_RELAY_CHUNK (512u * 1024u)
+#define ROCE_MESH_RELAY_SLOTS 32u
+#define ROCE_MESH_RELAY_CHUNK (128u * 1024u)
 #define ROCE_MESH_CTRL_SLOTS 64u
 #define ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
@@ -2803,8 +2803,8 @@ typedef struct {
     uint16_t lid[ROCE_MAX_LOCAL_HCAS];
     uint8_t gid[ROCE_MAX_LOCAL_HCAS][16];
     uint32_t mtu[ROCE_MAX_LOCAL_HCAS];
-    /* ring4==1: indexed by dir (0=CW, 1=CCW). */
-    uint8_t dir_hca[2];
+    /* ring4==1: indexed by dir (0=CW, 1=CCW) and rail/lane (0..1). */
+    uint8_t dir_hca[2][2];
     uint32_t dir_direct_qpn[2][2];
     uint32_t dir_relay_hop1_qpn[2];
     uint32_t dir_relay_hop2_qpn[2];
@@ -2847,11 +2847,11 @@ typedef struct roce_mesh {
     uint64_t peer_slab_bytes[ROCE_MESH_WORLD];
     uint64_t peer_aux_addr[ROCE_MESH_WORLD];
     uint32_t peer_slab_rkey[ROCE_MESH_WORLD][2];
-    uint32_t peer_aux_rkey[ROCE_MESH_WORLD];
+    uint32_t peer_aux_rkey[ROCE_MESH_WORLD][2];
 
     /* ring4 == 1 QPs & CQs (dir 0 = CW = (r+1)&3, dir 1 = CCW = (r+3)&3). */
     int dir_peer[2];
-    int dir_hca[2];
+    int dir_hca[2][2];
     struct ibv_cq *dir_direct_cq[2][2];
     struct ibv_qp *dir_direct_qp[2][2];
     struct ibv_cq *dir_relay_hop1_cq[2];
@@ -3107,8 +3107,9 @@ roce_mesh_t *roce_mesh_create(
     m->ctrl_fwd_off = m->ctrl_tx_off + 3u * ROCE_MESH_CTRL_SLOT_BYTES;
     size_t off = m->ctrl_fwd_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
     if (ring4 == 1) {
+        size_t desc_bytes = (2u * (size_t)ROCE_MESH_RELAY_SLOTS * sizeof(roce_mesh_relay_desc_t) + 4095u) & ~(size_t)4095u;
         m->relay_desc_off = off;
-        off += 4096u;
+        off += desc_bytes;
         m->relay_credit_off = off;
         off += 4096u;
         m->relay_data_off = off;
@@ -3163,25 +3164,28 @@ roce_mesh_t *roce_mesh_create(
     if (ring4 == 1) {
         for (int dir = 0; dir < 2; dir++) {
             int p = m->dir_peer[dir];
-            int h = route_hca[p * n_stripes + 0];
-            if (h < 0 || h >= n_hca) {
-                snprintf(m->err, sizeof(m->err), "invalid ring4 neighbor HCA %d for peer %d", h, p);
-                goto fail;
-            }
-            m->dir_hca[dir] = h;
-            blob.dir_hca[dir] = (uint8_t)h;
             for (int r = 0; r < 2; r++) {
+                int lane = (r < n_stripes) ? r : 0;
+                int h = route_hca[p * n_stripes + lane];
+                if (h < 0 || h >= n_hca) {
+                    snprintf(m->err, sizeof(m->err), "invalid ring4 neighbor HCA %d for peer %d rail %d", h, p, r);
+                    goto fail;
+                }
+                m->dir_hca[dir][r] = h;
+                blob.dir_hca[dir][r] = (uint8_t)h;
                 if (mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH * 2,
                                       &m->dir_direct_cq[dir][r], &m->dir_direct_qp[dir][r]) != 0) {
                     goto fail;
                 }
                 blob.dir_direct_qpn[dir][r] = m->dir_direct_qp[dir][r]->qp_num;
             }
-            if (mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH * 2,
+            int h0 = m->dir_hca[dir][0];
+            int h1 = m->dir_hca[dir][1];
+            if (mesh_create_rc_qp(m, h0, ROCE_MESH_SEND_DEPTH * 2,
                                   &m->dir_relay_hop1_cq[dir], &m->dir_relay_hop1_qp[dir]) != 0 ||
-                mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH * 2,
+                mesh_create_rc_qp(m, h1, ROCE_MESH_SEND_DEPTH * 2,
                                   &m->dir_relay_hop2_cq[dir], &m->dir_relay_hop2_qp[dir]) != 0 ||
-                mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH,
+                mesh_create_rc_qp(m, h0, ROCE_MESH_SEND_DEPTH,
                                   &m->dir_ctrl_cq[dir], &m->dir_ctrl_qp[dir]) != 0) {
                 goto fail;
             }
@@ -3248,27 +3252,28 @@ int roce_mesh_connect(roce_mesh_t *m, const void *all_blobs, size_t blobs_bytes)
         for (int dir = 0; dir < 2; dir++) {
             int nb = m->dir_peer[dir];
             int peer_dir = dir ^ 1;
-            int lh = m->dir_hca[dir];
-            int rh = (int)all[nb].dir_hca[peer_dir];
-            if (rh < 0 || rh >= (int)all[nb].n_hca) {
-                snprintf(m->err, sizeof(m->err), "neighbor %d invalid HCA %d", nb, rh);
-                return -1;
-            }
-            m->peer_slab_rkey[nb][0] = all[nb].slab_rkey[rh];
-            m->peer_slab_rkey[nb][1] = all[nb].slab_rkey[rh];
-            m->peer_aux_rkey[nb] = all[nb].aux_rkey[rh];
             for (int r = 0; r < 2; r++) {
+                int lh = m->dir_hca[dir][r];
+                int rh = (int)all[nb].dir_hca[peer_dir][r];
+                if (rh < 0 || rh >= (int)all[nb].n_hca) {
+                    snprintf(m->err, sizeof(m->err), "neighbor %d invalid HCA %d rail %d", nb, rh, r);
+                    return -1;
+                }
+                m->peer_slab_rkey[nb][r] = all[nb].slab_rkey[rh];
+                m->peer_aux_rkey[nb][r] = all[nb].aux_rkey[rh];
                 if (mesh_connect_rc_qp(m, m->dir_direct_qp[dir][r], lh,
                                        &all[nb], rh, all[nb].dir_direct_qpn[peer_dir][r]) != 0) {
                     return -1;
                 }
             }
-            if (mesh_connect_rc_qp(m, m->dir_relay_hop1_qp[dir], lh,
-                                   &all[nb], rh, all[nb].dir_relay_hop1_qpn[peer_dir]) != 0 ||
-                mesh_connect_rc_qp(m, m->dir_relay_hop2_qp[dir], lh,
-                                   &all[nb], rh, all[nb].dir_relay_hop2_qpn[peer_dir]) != 0 ||
-                mesh_connect_rc_qp(m, m->dir_ctrl_qp[dir], lh,
-                                   &all[nb], rh, all[nb].dir_ctrl_qpn[peer_dir]) != 0) {
+            int lh0 = m->dir_hca[dir][0], rh0 = (int)all[nb].dir_hca[peer_dir][0];
+            int lh1 = m->dir_hca[dir][1], rh1 = (int)all[nb].dir_hca[peer_dir][1];
+            if (mesh_connect_rc_qp(m, m->dir_relay_hop1_qp[dir], lh0,
+                                   &all[nb], rh0, all[nb].dir_relay_hop1_qpn[peer_dir]) != 0 ||
+                mesh_connect_rc_qp(m, m->dir_relay_hop2_qp[dir], lh1,
+                                   &all[nb], rh1, all[nb].dir_relay_hop2_qpn[peer_dir]) != 0 ||
+                mesh_connect_rc_qp(m, m->dir_ctrl_qp[dir], lh0,
+                                   &all[nb], rh0, all[nb].dir_ctrl_qpn[peer_dir]) != 0) {
                 return -1;
             }
         }
@@ -3283,7 +3288,7 @@ int roce_mesh_connect(roce_mesh_t *m, const void *all_blobs, size_t blobs_bytes)
                     return -1;
                 }
                 m->peer_slab_rkey[p][r] = all[p].slab_rkey[rh];
-                if (r == 0) m->peer_aux_rkey[p] = all[p].aux_rkey[rh];
+                m->peer_aux_rkey[p][r] = all[p].aux_rkey[rh];
                 if (mesh_connect_rc_qp(m, m->sw_direct_qp[p][r], lh,
                                        &all[p], rh, all[p].sw_direct_qpn[m->rank][r]) != 0) {
                     return -1;
@@ -3351,7 +3356,7 @@ static void *mesh_relay_main(void *arg) {
                 atomic_load_explicit((_Atomic uint64_t *)&d->seq_tail, memory_order_acquire) == rx_seq[s]) {
                 int out_dir = s;
                 int out_peer = m->dir_peer[out_dir];
-                int out_h = m->dir_hca[out_dir];
+                int out_h = m->dir_hca[out_dir][1];
                 roce_mesh_hca_t *hca = &m->hca[out_h];
                 uint64_t rdata_off = d->remote_data_off;
                 uint64_t rflag_off = d->remote_flag_off;
@@ -3377,7 +3382,7 @@ static void *mesh_relay_main(void *arg) {
                     wr_data.send_flags = (dbytes <= hca->max_inline_data ? IBV_SEND_INLINE : 0) |
                                          (has_flag ? 0 : IBV_SEND_SIGNALED);
                     wr_data.wr.rdma.remote_addr = m->peer_slab_addr[out_peer] + rdata_off;
-                    wr_data.wr.rdma.rkey = m->peer_slab_rkey[out_peer][0];
+                    wr_data.wr.rdma.rkey = m->peer_slab_rkey[out_peer][1];
                     wr_data.next = has_flag ? &wr_flag : NULL;
                     head = &wr_data;
                 }
@@ -3392,7 +3397,7 @@ static void *mesh_relay_main(void *arg) {
                     wr_flag.opcode = IBV_WR_RDMA_WRITE;
                     wr_flag.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
                     wr_flag.wr.rdma.remote_addr = m->peer_slab_addr[out_peer] + rflag_off;
-                    wr_flag.wr.rdma.rkey = m->peer_slab_rkey[out_peer][0];
+                    wr_flag.wr.rdma.rkey = m->peer_slab_rkey[out_peer][1];
                     wr_flag.next = NULL;
                     if (!head) head = &wr_flag;
                 }
@@ -3421,7 +3426,7 @@ static void *mesh_relay_main(void *arg) {
                 if (plen > 0u && plen <= ROCE_MESH_CTRL_MAX_PAYLOAD) {
                     int out_dir = 0; /* CW: Rank 1 -> Rank 2 */
                     int out_peer = m->dir_peer[out_dir];
-                    roce_mesh_hca_t *hca = &m->hca[m->dir_hca[out_dir]];
+                    roce_mesh_hca_t *hca = &m->hca[m->dir_hca[out_dir][1]];
                     uint64_t rbase = m->peer_aux_addr[out_peer] + m->ctrl_rx_off +
                                      (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
                     struct ibv_sge sge_p, sge_t;
@@ -3437,7 +3442,7 @@ static void *mesh_relay_main(void *arg) {
                     wr_p.opcode = IBV_WR_RDMA_WRITE;
                     wr_p.send_flags = (plen <= hca->max_inline_data) ? IBV_SEND_INLINE : 0;
                     wr_p.wr.rdma.remote_addr = rbase;
-                    wr_p.wr.rdma.rkey = m->peer_aux_rkey[out_peer];
+                    wr_p.wr.rdma.rkey = m->peer_aux_rkey[out_peer][1];
                     wr_p.next = &wr_t;
 
                     sge_t.addr = (uint64_t)(uintptr_t)&tval;
@@ -3449,7 +3454,7 @@ static void *mesh_relay_main(void *arg) {
                     wr_t.opcode = IBV_WR_RDMA_WRITE;
                     wr_t.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
                     wr_t.wr.rdma.remote_addr = rbase + ROCE_MESH_CTRL_TRAILER_OFF;
-                    wr_t.wr.rdma.rkey = m->peer_aux_rkey[out_peer];
+                    wr_t.wr.rdma.rkey = m->peer_aux_rkey[out_peer][1];
                     wr_t.next = NULL;
 
                     int rc = ibv_post_send(m->dir_relay_hop2_qp[out_dir], &wr_p, &bad);
@@ -3508,7 +3513,7 @@ static void *mesh_relay_main(void *arg) {
                 wr_c.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
                 wr_c.wr.rdma.remote_addr =
                     m->peer_aux_addr[in_peer] + m->relay_credit_off + (size_t)s * 64u;
-                wr_c.wr.rdma.rkey = m->peer_aux_rkey[in_peer];
+                wr_c.wr.rdma.rkey = m->peer_aux_rkey[in_peer][1];
                 int rc = ibv_post_send(m->dir_relay_hop2_qp[in_dir], &wr_c, &bad);
                 if (rc != 0) {
                     mesh_set_err(m, "ibv_post_send(relay_credit)", rc);
@@ -3613,7 +3618,7 @@ int roce_mesh_post_direct_write(
     if (m->ring4 == 1 && peer_rank == (m->rank ^ 2)) {
         int dir = (int)r; /* rail 0 -> CW (FWD_CW), rail 1 -> CCW (FWD_CCW) */
         int nb = m->dir_peer[dir];
-        roce_mesh_hca_t *hca = &m->hca[m->dir_hca[dir]];
+        roce_mesh_hca_t *hca = &m->hca[m->dir_hca[dir][0]];
         _Atomic uint64_t *credit_ptr =
             (_Atomic uint64_t *)(m->aux_buf + m->relay_credit_off + (size_t)dir * 64u);
         size_t n_chunks = (data_bytes == 0u)
@@ -3673,7 +3678,7 @@ int roce_mesh_post_direct_write(
                 wr_data.wr.rdma.remote_addr =
                     m->peer_aux_addr[nb] + m->relay_data_off +
                     ((size_t)dir * ROCE_MESH_RELAY_SLOTS + rslot) * ROCE_MESH_RELAY_CHUNK;
-                wr_data.wr.rdma.rkey = m->peer_aux_rkey[nb];
+                wr_data.wr.rdma.rkey = m->peer_aux_rkey[nb][0];
                 wr_data.next = &wr_desc;
                 head = &wr_data;
             }
@@ -3689,7 +3694,7 @@ int roce_mesh_post_direct_write(
             wr_desc.wr.rdma.remote_addr =
                 m->peer_aux_addr[nb] + m->relay_desc_off +
                 ((size_t)dir * ROCE_MESH_RELAY_SLOTS + rslot) * sizeof(roce_mesh_relay_desc_t);
-            wr_desc.wr.rdma.rkey = m->peer_aux_rkey[nb];
+            wr_desc.wr.rdma.rkey = m->peer_aux_rkey[nb][0];
             wr_desc.next = NULL;
 
             int rc = ibv_post_send(m->dir_relay_hop1_qp[dir], head, &bad);
@@ -3710,8 +3715,8 @@ int roce_mesh_post_direct_write(
     if (m->ring4 == 1) {
         int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
         qp = m->dir_direct_qp[dir][r];
-        hca = &m->hca[m->dir_hca[dir]];
-        remote_rkey = m->peer_slab_rkey[peer_rank][0];
+        hca = &m->hca[m->dir_hca[dir][r]];
+        remote_rkey = m->peer_slab_rkey[peer_rank][r];
     } else {
         qp = m->sw_direct_qp[peer_rank][r];
         hca = &m->hca[m->sw_hca[peer_rank][r]];
@@ -3825,21 +3830,21 @@ int roce_mesh_post_ctrl_send(
         if (peer_rank == 2) {
             int nb = m->dir_peer[0]; /* Rank 1 */
             qp = m->dir_ctrl_qp[0];
-            hca = &m->hca[m->dir_hca[0]];
+            hca = &m->hca[m->dir_hca[0][0]];
             rbase = m->peer_aux_addr[nb] + m->ctrl_fwd_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
-            rrkey = m->peer_aux_rkey[nb];
+            rrkey = m->peer_aux_rkey[nb][0];
         } else {
             int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
             qp = m->dir_ctrl_qp[dir];
-            hca = &m->hca[m->dir_hca[dir]];
+            hca = &m->hca[m->dir_hca[dir][0]];
             rbase = m->peer_aux_addr[peer_rank] + m->ctrl_rx_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
-            rrkey = m->peer_aux_rkey[peer_rank];
+            rrkey = m->peer_aux_rkey[peer_rank][0];
         }
     } else {
         qp = m->sw_ctrl_qp[peer_rank];
         hca = &m->hca[m->sw_hca[peer_rank][0]];
         rbase = m->peer_aux_addr[peer_rank] + m->ctrl_rx_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
-        rrkey = m->peer_aux_rkey[peer_rank];
+        rrkey = m->peer_aux_rkey[peer_rank][0];
     }
 
     int use_inline = (nbytes <= hca->max_inline_data);
