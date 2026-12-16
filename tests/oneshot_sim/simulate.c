@@ -215,6 +215,19 @@ int ibv_poll_cq(struct ibv_cq *cq, int max, struct ibv_wc *wc) {
     pthread_mutex_unlock(&lock);
     return n;
 }
+static void deliver_mesh_desc(struct transfer *t) {
+    roce_mesh_relay_desc_t src_d;
+    memset(&src_d, 0, sizeof(src_d));
+    memcpy(&src_d, t->inline_buf, ROCE_MESH_DESC_WIRE_BYTES);
+    roce_mesh_relay_desc_t *dst_d = (roce_mesh_relay_desc_t *)t->dest;
+    dst_d->remote_data_off = src_d.remote_data_off;
+    dst_d->remote_flag_off = src_d.remote_flag_off;
+    dst_d->flag_val = src_d.flag_val;
+    dst_d->data_bytes = src_d.data_bytes;
+    dst_d->flags = src_d.flags;
+    __atomic_store_n(&dst_d->seq_head, src_d.seq_head, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst_d->seq_tail, src_d.seq_tail, __ATOMIC_RELEASE);
+}
 static void deliver(struct ibv_qp *q) {
     if (!q || !q->head) return;
     struct transfer *t = q->head;
@@ -227,17 +240,7 @@ static void deliver(struct ibv_qp *q) {
         memcpy(&v, t->inline_buf, 8);
         __atomic_store_n((uint64_t *)t->dest, v, __ATOMIC_RELEASE);
     } else if (t->inline_data && t->is_flag && t->bytes == ROCE_MESH_DESC_WIRE_BYTES) {
-        roce_mesh_relay_desc_t src_d;
-        memset(&src_d, 0, sizeof(src_d));
-        memcpy(&src_d, t->inline_buf, ROCE_MESH_DESC_WIRE_BYTES);
-        roce_mesh_relay_desc_t *dst_d = (roce_mesh_relay_desc_t *)t->dest;
-        dst_d->remote_data_off = src_d.remote_data_off;
-        dst_d->remote_flag_off = src_d.remote_flag_off;
-        dst_d->flag_val = src_d.flag_val;
-        dst_d->data_bytes = src_d.data_bytes;
-        dst_d->flags = src_d.flags;
-        __atomic_store_n(&dst_d->seq_head, src_d.seq_head, __ATOMIC_RELEASE);
-        __atomic_store_n(&dst_d->seq_tail, src_d.seq_tail, __ATOMIC_RELEASE);
+        deliver_mesh_desc(t);
     } else if (t->inline_data) {
         memcpy(t->dest, t->inline_buf, t->bytes);
     } else {
@@ -1106,6 +1109,7 @@ static void mesh_run_test(int is_ring4) {
                     }
                 }
             }
+            for (int k = 0; k < 64; k++) mesh_progress(is_ring4);
             seq++;
         }
     }
