@@ -10,8 +10,8 @@ struct transfer {
     struct transfer *next;
     uint8_t *source, *dest;
     size_t bytes;
-    uint32_t inline_value;
-    int inline_data, signaled;
+    uint8_t inline_buf[ROCE_MAX_INLINE_DATA];
+    int inline_data, is_flag, signaled;
     uint64_t id;
 };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -19,8 +19,8 @@ static roce_ctx_t *ranks[4];
 static roce_p2p_ctx_t *p2p_ranks[4];
 static uint32_t rng = 1;
 static unsigned random_u32(void) { rng ^= rng << 13; rng ^= rng >> 17; return rng ^= rng << 5; }
-static int world, ring4, stripes, rotate, exchange_mode, p2p_mode;
-static uint64_t messages;
+static int world, ring4, stripes, rotate, exchange_mode, single_lane_mode, p2p_mode;
+static uint64_t messages, inline_payloads;
 static unsigned posted_in_round[4];
 static uint32_t posted_seq[4];
 static uint64_t direct_bytes[4][4], relay_bytes[4][4], stage_bytes[4][4];
@@ -41,10 +41,16 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
             roce_p2p_ctx_t *c = p2p_ranks[qp->source], *d = p2p_ranks[qp->dest];
             assert(t->dest >= d->region && t->dest + t->bytes <= d->region + d->region_bytes);
             t->inline_data = !!(wr->send_flags & IBV_SEND_INLINE);
+            t->is_flag = (wr->next == NULL);
             t->signaled = !!(wr->send_flags & IBV_SEND_SIGNALED);
             if (t->inline_data) {
-                assert(t->bytes == 4);
-                memcpy(&t->inline_value, t->source, 4);
+                assert(t->bytes > 0 && t->bytes <= c->hca[qp->hca].max_inline_data);
+                if (t->is_flag) {
+                    assert(t->bytes == 4);
+                } else {
+                    inline_payloads++;
+                }
+                memcpy(t->inline_buf, t->source, t->bytes);
             } else {
                 assert(t->source >= c->region && t->source + t->bytes <= c->region + c->region_bytes);
                 assert(wr->sg_list->lkey == c->hca[qp->hca].mr->lkey);
@@ -77,7 +83,7 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
         assert(ordinal < 8);
         assert(qp->hca == (r + (int)(seq & 3u) + (int)(ordinal % 4)) % 4);
         assert((qp->dest == (r+2)%4) == ((ordinal / 4 + (seq & 1u)) % 2));
-    } else if (ring4 == 0) {
+    } else if (ring4 == 0 && !single_lane_mode) {
         struct ibv_send_wr *last = wr;
         while (last->next) last = last->next;
         uint32_t seq;
@@ -102,39 +108,45 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
         roce_ctx_t *c = ranks[qp->source], *d = ranks[qp->dest];
         assert(t->dest >= d->region && t->dest + t->bytes <= d->region + d->region_bytes);
         t->inline_data = !!(wr->send_flags & IBV_SEND_INLINE);
+        t->is_flag = (wr->next == NULL);
         t->signaled = !!(wr->send_flags & IBV_SEND_SIGNALED);
         if (t->inline_data) {
-            assert(t->bytes == 4);
-            memcpy(&t->inline_value, t->source, 4);
+            assert(t->bytes > 0 && t->bytes <= c->hca[qp->hca].max_inline_data);
+            memcpy(t->inline_buf, t->source, t->bytes);
+            if (t->is_flag) {
+                assert(t->bytes == 4);
+            } else {
+                inline_payloads++;
+            }
         } else {
             assert(t->source >= c->region && t->source + t->bytes <= c->region + c->region_bytes);
             assert(wr->sg_list->lkey == c->hca[qp->hca].mr->lkey);
-            if (ring4 == 1) {
-                size_t offset = (size_t)(t->dest - d->region - d->recv_off);
-                int origin = (int)(offset / (2 * d->slot_bytes));
-                assert(origin >= 0 && origin < world);
-                uint32_t seq;
-                assert(wr->next && (wr->next->send_flags & IBV_SEND_INLINE));
-                memcpy(&seq, (void *)(uintptr_t)wr->next->sg_list->addr, 4);
-                if (origin == qp->source) {
-                    assert(qp->dest == (origin + 1) % 4 || qp->dest == (origin + 3) % 4);
-                    direct_bytes[origin][qp->dest] += t->bytes;
-                } else if (origin == qp->dest) {
-                    assert(exchange_mode);
-                    assert(qp->dest == (qp->source + 1) % 4 || qp->dest == (qp->source + 3) % 4);
-                    stage_bytes[qp->source][qp->dest] += t->bytes;
-                } else {
-                    assert(qp->dest == (origin + 2) % 4);
-                    relay_bytes[qp->source][qp->dest] += t->bytes;
-                }
-                // Every pack reaches each consumer exactly once, even when
-                // the two routes deliver flags/data at very different times.
-                size_t begin = (offset % d->slot_bytes) / 16;
-                for (size_t i = begin; i < begin + t->bytes / 16; i++) {
-                    assert(!written_valid[origin][qp->dest][i] || written_seq[origin][qp->dest][i] != seq);
-                    written_valid[origin][qp->dest][i] = 1;
-                    written_seq[origin][qp->dest][i] = seq;
-                }
+        }
+        if (!t->is_flag && ring4 == 1) {
+            size_t offset = (size_t)(t->dest - d->region - d->recv_off);
+            int origin = (int)(offset / (2 * d->slot_bytes));
+            assert(origin >= 0 && origin < world);
+            uint32_t seq;
+            assert(wr->next && (wr->next->send_flags & IBV_SEND_INLINE));
+            memcpy(&seq, (void *)(uintptr_t)wr->next->sg_list->addr, 4);
+            if (origin == qp->source) {
+                assert(qp->dest == (origin + 1) % 4 || qp->dest == (origin + 3) % 4);
+                direct_bytes[origin][qp->dest] += t->bytes;
+            } else if (origin == qp->dest) {
+                assert(exchange_mode);
+                assert(qp->dest == (qp->source + 1) % 4 || qp->dest == (qp->source + 3) % 4);
+                stage_bytes[qp->source][qp->dest] += t->bytes;
+            } else {
+                assert(qp->dest == (origin + 2) % 4);
+                relay_bytes[qp->source][qp->dest] += t->bytes;
+            }
+            // Every pack reaches each consumer exactly once, even when
+            // the two routes deliver flags/data at very different times.
+            size_t begin = (offset % d->slot_bytes) / 16;
+            for (size_t i = begin; i < begin + t->bytes / 16; i++) {
+                assert(!written_valid[origin][qp->dest][i] || written_seq[origin][qp->dest][i] != seq);
+                written_valid[origin][qp->dest][i] = 1;
+                written_seq[origin][qp->dest][i] = seq;
             }
         }
         int path = -1;
@@ -160,8 +172,15 @@ int ibv_poll_cq(struct ibv_cq *cq, int max, struct ibv_wc *wc) {
 static void deliver(struct ibv_qp *q) {
     if (!q || !q->head) return;
     struct transfer *t = q->head;
-    if (t->inline_data) __atomic_store_n((uint32_t *)t->dest, t->inline_value, __ATOMIC_RELEASE);
-    else memcpy(t->dest, t->source, t->bytes);
+    if (t->inline_data && t->is_flag) {
+        uint32_t v;
+        memcpy(&v, t->inline_buf, 4);
+        __atomic_store_n((uint32_t *)t->dest, v, __ATOMIC_RELEASE);
+    } else if (t->inline_data) {
+        memcpy(t->dest, t->inline_buf, t->bytes);
+    } else {
+        memcpy(t->dest, t->source, t->bytes);
+    }
     if (t->signaled) {
         assert(q->cq->write - q->cq->read < 1024);
         q->cq->entries[q->cq->write++ % 1024] = (struct ibv_wc){.wr_id=t->id, .status=IBV_WC_SUCCESS};
@@ -183,6 +202,9 @@ static uint32_t *flag(roce_ctx_t *c, int src, uint32_t seq, int lane) {
     return (uint32_t *)(c->region + c->flag_off + (((size_t)src * 2 + (seq & 1)) * flag_lanes(c) + lane) * ROCE_FLAG_STRIDE);
 }
 static int receive_lanes(int rank, int peer) {
+    if (single_lane_mode && !rotate) {
+        return (ring4 == 1 && peer == (rank + 2) % world) ? 2 : 1;
+    }
     if (ring4 == 1 && peer == (rank + 2) % world) return 2 * stripes;
     return peer_width(world, rank, peer, stripes);
 }
@@ -212,6 +234,7 @@ static void setup(uint32_t seed) {
             c->hca[h].mr=calloc(1, sizeof(struct ibv_mr));
             c->hca[h].mr->lkey = c->hca[h].mr->rkey = 100 + r*4+h;
             c->hca[h].gid_index = 3 + (r + h) % 3;  // per-HCA slots, as after a link flap
+            c->hca[h].max_inline_data = ROCE_MAX_INLINE_DATA;
         }
         int edge=0;
         for (int p=0; p<world; p++) {
@@ -285,7 +308,8 @@ static void run(unsigned count, uint32_t seed) {
                     for(unsigned i=0;i<bytes;i++) send[i]=pattern(r,seq,i);
                 }
                 uint32_t *ctrl=(uint32_t *)(c->region+c->ctrl_off);
-                __atomic_store_n(&ctrl[4+(seq&1)],exchange_mode?(bytes|ROCE_MODE_EXCHANGE):bytes,__ATOMIC_RELEASE);
+                uint32_t raw_nb = bytes | (exchange_mode ? ROCE_MODE_EXCHANGE : 0u) | (single_lane_mode ? ROCE_MODE_SINGLE_LANE : 0u);
+                __atomic_store_n(&ctrl[4+(seq&1)],raw_nb,__ATOMIC_RELEASE);
                 __atomic_store_n(ctrl,seq,__ATOMIC_RELEASE); active[r]=1;
             }
             if(active[r]) {
@@ -306,11 +330,17 @@ static void run(unsigned count, uint32_t seed) {
     // Wait for the final operation to be posted on every proxy before teardown.
     // GPU completion alone need not mean its own host proxy has finished.
     for(int i=0;i<1000;i++) progress();
-    if (ring4 == 0 && stripes == 2) {
+    if (ring4 == 0 && stripes == 2 && !single_lane_mode) {
         for (int r = 0; r < world; r++) {
             uint64_t lane0 = ranks[r]->hca[0].bytes_posted + ranks[r]->hca[2].bytes_posted;
             uint64_t lane1 = ranks[r]->hca[1].bytes_posted + ranks[r]->hca[3].bytes_posted;
             assert((lane0 > lane1 ? lane0 - lane1 : lane1 - lane0) <= (uint64_t)(world - 1) * 16);
+        }
+    }
+    if (single_lane_mode && stripes == 2 && !rotate) {
+        for (int r = 0; r < world; r++) {
+            assert(ranks[r]->hca[1].bytes_posted == 0);
+            if (ranks[r]->n_hca > 3) assert(ranks[r]->hca[3].bytes_posted == 0);
         }
     }
     if (ring4 == 1) {
@@ -584,6 +614,7 @@ static void p2p_setup(uint32_t seed) {
             c->hca[h].mr = calloc(1, sizeof(struct ibv_mr));
             c->hca[h].mr->lkey = c->hca[h].mr->rkey = 200 + r * 4 + h;
             c->hca[h].gid_index = (r + h) % 6 + 2;
+            c->hca[h].max_inline_data = ROCE_MAX_INLINE_DATA;
         }
         for (int p = 0; p < world; p++) {
             if (p == r) continue;
@@ -728,12 +759,73 @@ static void p2p_failures(void) {
     p2p_cleanup();
 }
 
+struct host_op_arg {
+    int rank;
+    unsigned count;
+};
+static atomic_int host_op_done;
+
+static void *host_op_worker(void *arg) {
+    struct host_op_arg *a = (struct host_op_arg *)arg;
+    roce_ctx_t *c = ranks[a->rank];
+    for (unsigned i = 1; i <= a->count; i++) {
+        uint32_t seq = i;
+        unsigned bytes = size_at(seq);
+        int ex = (i & 1u) != 0;
+        int sl = (i & 2u) != 0;
+        uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
+        if (ex) {
+            for (int p = 0; p < world; p++) if (p != a->rank)
+                for (unsigned j = 0; j < bytes; j++) send[(size_t)p * bytes + j] = pattern_ex(a->rank, p, seq, j);
+        } else {
+            for (unsigned j = 0; j < bytes; j++) send[j] = pattern(a->rank, seq, j);
+        }
+        uint32_t raw_nb = bytes | (ex ? ROCE_MODE_EXCHANGE : 0u) | (sl ? ROCE_MODE_SINGLE_LANE : 0u);
+        assert(roce_host_op(c, seq, raw_nb, 5000000ull) == 0);
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            uint8_t *recv = c->region + c->recv_off + ((size_t)p * 2 + (seq & 1u)) * c->slot_bytes;
+            for (unsigned j = 0; j < bytes; j++)
+                assert(recv[j] == (ex ? pattern_ex(p, a->rank, seq, j) : pattern(p, seq, j)));
+        }
+    }
+    atomic_fetch_add(&host_op_done, 1);
+    return NULL;
+}
+
+static void host_op_ring4_test(void) {
+    world = 4; ring4 = 1; stripes = 2; rotate = 0; exchange_mode = 1; single_lane_mode = 0;
+    setup(0);
+    roce_set_host_wake(1);
+    roce_host_poll_busy_enter();
+    assert(roce_get_host_poll_busy() == 1);
+    for (int r = 0; r < world; r++) assert(!roce_start(ranks[r]));
+    atomic_store(&host_op_done, 0);
+    pthread_t th[4];
+    struct host_op_arg args[4];
+    for (int r = 0; r < world; r++) {
+        args[r] = (struct host_op_arg){.rank = r, .count = 200};
+        assert(pthread_create(&th[r], NULL, host_op_worker, &args[r]) == 0);
+    }
+    while (atomic_load(&host_op_done) < world) {
+        progress();
+    }
+    for (int r = 0; r < world; r++) pthread_join(th[r], NULL);
+    for (int i = 0; i < 1000; i++) progress();
+    roce_host_poll_busy_exit();
+    assert(roce_get_host_poll_busy() == 0);
+    roce_set_host_wake(0);
+    exchange_mode = 0;
+    cleanup();
+}
+
 int main(void) {
     for(stripes=1;stripes<=2;stripes++) {
         world=3;ring4=0;run(1000,0);
         exchange_mode=1;run(500,0);exchange_mode=0;
+        single_lane_mode=1;run(500,0);exchange_mode=1;run(300,0);exchange_mode=0;single_lane_mode=0;
         world=4;ring4=1;run(3000,0);run(1000,UINT32_MAX-100);
         exchange_mode=1;run(1000,0);run(500,UINT32_MAX-100);exchange_mode=0;
+        single_lane_mode=1;run(1000,0);exchange_mode=1;run(500,0);exchange_mode=0;single_lane_mode=0;
         failures(); independent_directions();
         world=4;ring4=2;run(3000,0);run(1000,UINT32_MAX-100);
         exchange_mode=1;run(500,0);exchange_mode=0;
@@ -747,9 +839,11 @@ int main(void) {
         world=4;p2p_run(200,0);p2p_run(100,UINT32_MAX-100);
     }
     p2p_failures();
+    host_op_ring4_test();
     placement();
     gid_selection();
-    printf("PASS: direct3/ring4/mesh4, 1/2/4 paths, 31000 collectives, broadcast+exchange, p2p credit ring (w2/w4/wrap), bidirectional byte balance, independent directions, no duplicate packs, wrap, delayed DMA, stop/errors, thread placement, GID selection by address (%llu writes)\n", (unsigned long long)messages);
+    assert(inline_payloads > 0);
+    printf("PASS: direct3/ring4/mesh4, 1/2/4 paths, single-lane+inline(%llu), host-op+futex, broadcast+exchange, p2p credit ring, bidirectional byte balance, independent directions, no duplicate packs, wrap, delayed DMA, stop/errors, thread placement, GID selection by address (%llu writes)\n", (unsigned long long)inline_payloads, (unsigned long long)messages);
 }
 
 /* Setup/teardown stubs. Contexts are supplied by setup; no fake successful NIC discovery. */

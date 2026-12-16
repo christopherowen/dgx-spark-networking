@@ -49,6 +49,10 @@
 #include <sys/prctl.h>
 #endif
 #include <time.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #ifndef CPU_SETSIZE
@@ -66,6 +70,7 @@
 #define ROCE_CTRL_TIMEOUT_WORD 7
 #define ROCE_PORT 1
 #define ROCE_SEND_DEPTH 256
+#define ROCE_MAX_INLINE_DATA 256u
 #define ROCE_ABI_VERSION 10
 // High bit of the doorbell byte count: each peer p receives its own chunk
 // staged at send[slot] + p * chunk_bytes (reduce-scatter and all-to-all
@@ -74,10 +79,26 @@
 // flag[m][slot][fragment]) on hop 1 and forwarded into opp's recv[rank][slot]
 // on hop 2, so the GPU flag wait is unchanged.
 #define ROCE_MODE_EXCHANGE 0x80000000u
-// Model graphs leave sub-millisecond gaps between collectives.  Keep the
-// proxy hot across those gaps; sleeping there adds one scheduler wakeup to
-// every collective on the graph's critical path.
-#define ROCE_IDLE_SPINS 20000000
+// Bit 30 of the doorbell byte count: send/relay over physical lane 0 only
+// (halving doorbells, CQ completions and flag polls for small payloads).
+// Direct neighbours write flag_lane 0; ring4 opposite peers write flag_lanes 0
+// and 1 (CW and CCW halves). Ignored when mesh_rotate is active.
+#define ROCE_MODE_SINGLE_LANE 0x40000000u
+// Wall-clock active spin before parking the proxy thread on a futex.
+// Active decode/prefill steps leave multi-millisecond gaps (vocab, drafter,
+// prefill chunks, Engram reads); spin for 500 ms across active gaps, then park
+// cleanly on FUTEX_WAIT_PRIVATE (overridable via SPARKNET_ROCE_IDLE_SPIN_MS).
+// When host-wake mode is enabled (roce_set_host_wake(1) or
+// SPARKNET_ROCE_HOST_WAKE=1), the proxy sleeps indefinitely with zero polling
+// wakeups until roce_wake_all() signals incoming work; otherwise it wakes on a
+// fallback timeout (default 3 ms, above GB10 LPI-3 residency).
+#define ROCE_IDLE_SPIN_DEFAULT_MS 500ull
+#define ROCE_IDLE_SPIN_MAX_MS 60000ull
+#define ROCE_IDLE_DEEP_DEFAULT_US 3000ull
+#define ROCE_IDLE_SLEEP_MAX_US 100000ull
+#define ROCE_POLL_BUSY_SPIN_NS 300000ull
+#define ROCE_POLL_BUSY_SLEEP_US 200ull
+#define ROCE_MAX_PROXY_SLOTS 64
 
 typedef struct {
     uint32_t abi, world, rank, ring4, mesh_rotate;
@@ -106,9 +127,10 @@ typedef struct {
     int gid_index;
     uint16_t lid;
     enum ibv_mtu mtu;
+    uint32_t max_inline_data;
 } roce_hca_t;
 
-typedef struct {
+typedef struct roce_ctx_s {
     int world;
     int rank;
     int ring4;
@@ -131,6 +153,7 @@ typedef struct {
     pthread_t thread;
     atomic_int running;
     atomic_int failed;
+    int parked_slot;
     uint32_t last_seq;
     uint64_t ops_posted;
     uint64_t writes_completed;
@@ -369,6 +392,39 @@ static int resolve_proxy_cpus(const char *value, uint64_t *mask, char *err, size
     return count;
 }
 
+static uint8_t configured_qp_timeout(void) {
+    const char *raw = getenv("SPARKNET_ROCE_QP_TIMEOUT");
+    if (raw == NULL || raw[0] == '\0') {
+        return 14;
+    }
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || val < 1 || val > 31) {
+        return 14;
+    }
+    return (uint8_t)val;
+}
+
+#ifdef __linux__
+static void apply_proxy_rt_prio(void) {
+    const char *raw = getenv("SPARKNET_ROCE_PROXY_RT_PRIO");
+    if (raw == NULL || raw[0] == '\0') {
+        return;
+    }
+    char *end = NULL;
+    errno = 0;
+    long prio = strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || prio < 1 || prio > 99) {
+        return;
+    }
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = (int)prio;
+    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+}
+#endif
+
 // Name the proxy thread and apply the requested placement from inside it.
 static int place_proxy_thread(roce_ctx_t *c) {
 #ifdef __linux__
@@ -388,6 +444,7 @@ static int place_proxy_thread(roce_ctx_t *c) {
             return -1;
         }
     }
+    apply_proxy_rt_prio();
     int cpu = sched_getcpu();
     c->proxy_cpu_observed_plus1 = cpu >= 0 ? cpu + 1 : 0;
 #else
@@ -554,6 +611,7 @@ static int open_hca(roce_ctx_t *c, int h, const char *name, uint32_t gid_network
         set_err(c, "ibv_create_cq", errno);
         return -1;
     }
+    hca->max_inline_data = ROCE_MAX_INLINE_DATA;
     for (int p = 0; p < c->world; p++) {
         if (!adjacent(c->world, c->rank, p, c->ring4)) {
             continue;
@@ -567,11 +625,14 @@ static int open_hca(roce_ctx_t *c, int h, const char *name, uint32_t gid_network
         attr.cap.max_recv_wr = 1;
         attr.cap.max_send_sge = 1;
         attr.cap.max_recv_sge = 1;
-        attr.cap.max_inline_data = 16;
+        attr.cap.max_inline_data = ROCE_MAX_INLINE_DATA;
         hca->qp[p] = ibv_create_qp(hca->pd, &attr);
         if (hca->qp[p] == NULL) {
             set_err(c, "ibv_create_qp", errno);
             return -1;
+        }
+        if ((uint32_t)attr.cap.max_inline_data < hca->max_inline_data) {
+            hca->max_inline_data = (uint32_t)attr.cap.max_inline_data;
         }
         struct ibv_qp_attr init;
         memset(&init, 0, sizeof(init));
@@ -783,7 +844,7 @@ static int connect_qp(roce_ctx_t *c, int local_h, int remote_h, int p,
     struct ibv_qp_attr rts;
     memset(&rts, 0, sizeof(rts));
     rts.qp_state = IBV_QPS_RTS;
-    rts.timeout = 14;
+    rts.timeout = configured_qp_timeout();
     rts.retry_cnt = 7;
     rts.rnr_retry = 7;
     rts.sq_psn = 0;
@@ -935,6 +996,9 @@ static int post_fragment(roce_ctx_t *c, uint32_t seq,
             data_wr.sg_list = &data_sge;
             data_wr.num_sge = 1;
             data_wr.opcode = IBV_WR_RDMA_WRITE;
+            if (stripe_bytes <= hca->max_inline_data) {
+                data_wr.send_flags = IBV_SEND_INLINE;
+            }
             data_wr.wr.rdma.remote_addr =
                 remote + c->recv_off +
                 ((uint64_t)origin * ROCE_SLOTS + slot) * c->slot_bytes +
@@ -982,14 +1046,16 @@ static int post_peer(roce_ctx_t *c, uint32_t seq, uint32_t nbytes,
     return 0;
 }
 
-static int relay_both_directions_mode(roce_ctx_t *c, uint32_t seq, uint32_t nbytes, int exchange) {
+static int relay_both_directions_mode(roce_ctx_t *c, uint32_t seq, uint32_t nbytes,
+                                      int exchange, int single_lane) {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     volatile uint32_t *ctrl = (volatile uint32_t *)(c->region + c->ctrl_off);
     // The same timeout as the kernels' waits (microseconds, host-set): a relay
     // waits for the same peers, so it may wait as long and no longer.
     const int64_t limit_ns = 1000LL * (int64_t)__atomic_load_n(&ctrl[ROCE_CTRL_TIMEOUT_WORD], __ATOMIC_RELAXED);
-    unsigned pending = (1u << (2 * c->n_stripes)) - 1u;
+    const int active_stripes = single_lane ? 1 : c->n_stripes;
+    unsigned pending = (1u << (2 * active_stripes)) - 1u;
     for (unsigned spins = 0;; spins++) {
         if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
             snprintf(c->err, sizeof(c->err), "relay stopped at seq %u: the runtime is closing", seq);
@@ -1003,7 +1069,7 @@ static int relay_both_directions_mode(roce_ctx_t *c, uint32_t seq, uint32_t nbyt
         }
         // Do not wait for one direction before progressing the other. Each
         // fragment can forward as soon as its own first-hop lane has arrived.
-        for (int fragment = 0; fragment < 2 * c->n_stripes; fragment++) {
+        for (int fragment = 0; fragment < 2 * active_stripes; fragment++) {
             unsigned bit = 1u << fragment;
             if (!(pending & bit)) continue;
             int direction = fragment % 2, lane = fragment / 2;
@@ -1031,7 +1097,7 @@ static int relay_both_directions_mode(roce_ctx_t *c, uint32_t seq, uint32_t nbyt
             __sync_synchronize();
 #endif
             uint32_t offset, packs;
-            stripe_range(nbytes, c->n_stripes, lane, &offset, &packs);
+            stripe_range(nbytes, active_stripes, lane, &offset, &packs);
             // Split each physical stripe into disjoint 16-byte packs. Rotate
             // the odd pack across epochs and lanes instead of biasing one path.
             uint32_t first = (packs + ((seq + (uint32_t)lane) & 1u)) / 2;
@@ -1064,12 +1130,13 @@ static int relay_both_directions_mode(roce_ctx_t *c, uint32_t seq, uint32_t nbyt
 }
 
 static inline int relay_both_directions(roce_ctx_t *c, uint32_t seq, uint32_t nbytes) {
-    return relay_both_directions_mode(c, seq, nbytes, 0);
+    return relay_both_directions_mode(c, seq, nbytes, 0, 0);
 }
 
 static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
     int exchange = (raw_nbytes & ROCE_MODE_EXCHANGE) != 0;
-    uint32_t nbytes = raw_nbytes & ~ROCE_MODE_EXCHANGE;
+    int single_lane = ((raw_nbytes & ROCE_MODE_SINGLE_LANE) != 0) && !c->mesh_rotate;
+    uint32_t nbytes = raw_nbytes & ~(ROCE_MODE_EXCHANGE | ROCE_MODE_SINGLE_LANE);
     size_t required = exchange ? (size_t)c->world * (size_t)nbytes : (size_t)nbytes;
     if (nbytes == 0 || nbytes % 16 != 0 || required > c->slot_bytes) {
         snprintf(c->err, sizeof(c->err), "invalid RoCE payload size %u (slot %zu)", nbytes, c->slot_bytes);
@@ -1096,6 +1163,7 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
             }
         }
     } else {
+        int active_stripes = single_lane ? 1 : c->n_stripes;
         if (c->ring4 == 1 && exchange) {
             // Post the opposite rank's two disjoint halves first so the
             // neighbours can relay hop 2 while the direct neighbour payloads
@@ -1104,9 +1172,9 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
             int prev = (c->rank + c->world - 1) % c->world;
             int opp = (c->rank + 2) % c->world;
             uint8_t *opp_send = send + (size_t)opp * nbytes;
-            for (int lane = 0; lane < c->n_stripes; lane++) {
+            for (int lane = 0; lane < active_stripes; lane++) {
                 uint32_t offset, packs;
-                stripe_range(nbytes, c->n_stripes, lane, &offset, &packs);
+                stripe_range(nbytes, active_stripes, lane, &offset, &packs);
                 uint32_t first = (packs + ((seq + (uint32_t)lane) & 1u)) / 2;
                 if (post_fragment(c, seq, next, next, opp_send, lane,
                                   (uint64_t)offset * 16, first * 16, 2 * lane) != 0)
@@ -1120,13 +1188,18 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
             int p = (c->rank + step) % c->world;
             if (adjacent(c->world, c->rank, p, c->ring4)) {
                 uint8_t *peer_send = send + (exchange ? (size_t)p * nbytes : 0);
-                if (post_peer(c, seq, nbytes, c->rank, p, peer_send) != 0) return -1;
+                if (single_lane) {
+                    if (post_fragment(c, seq, c->rank, p, peer_send, 0, 0, nbytes, 0) != 0)
+                        return -1;
+                } else {
+                    if (post_peer(c, seq, nbytes, c->rank, p, peer_send) != 0) return -1;
+                }
             }
         }
     }
     trace_mark(c, seq, TRACE_POSTED);
     if (c->ring4 == 1) {
-        if (relay_both_directions_mode(c, seq, nbytes, exchange) != 0) return -1;
+        if (relay_both_directions_mode(c, seq, nbytes, exchange, single_lane) != 0) return -1;
         trace_mark(c, seq, TRACE_RELAYED);
     }
     c->ops_posted += 1;
@@ -1136,6 +1209,231 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
         }
     }
     trace_mark(c, seq, TRACE_DRAINED);
+    return 0;
+}
+
+// Process-lifetime parked-word table so roce_wake_all() never dereferences a
+// destroyed context even under concurrent teardown.
+// g_wake_epoch + g_parked_count form a seq_cst Peterson-style handshake so a
+// roce_wake_all() that races just before the proxy stores parked=1 is never
+// lost even when the GPU doorbell will not be written for milliseconds later.
+static _Alignas(64) atomic_uint g_parked_words[ROCE_MAX_PROXY_SLOTS];
+static _Alignas(64) atomic_uint_least64_t g_wake_epoch;
+static _Alignas(64) atomic_int g_parked_count;
+static _Alignas(64) atomic_int g_host_busy;
+static _Alignas(64) atomic_int g_host_poll_busy;
+static atomic_int g_parked_in_use[ROCE_MAX_PROXY_SLOTS];
+static atomic_int g_parked_hi;
+static atomic_int g_host_wake;
+static atomic_int g_host_wake_env_checked;
+
+static inline void futex_wait_private(atomic_uint *addr, uint32_t expected,
+                                      const struct timespec *timeout) {
+#ifdef __linux__
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, timeout, NULL, 0);
+#else
+    if (atomic_load_explicit(addr, memory_order_acquire) == expected) {
+        struct timespec fallback = timeout ? *timeout : (struct timespec){0, 100000};
+        if (fallback.tv_sec > 0 || fallback.tv_nsec > 1000000) {
+            fallback.tv_sec = 0;
+            fallback.tv_nsec = 100000;
+        }
+        nanosleep(&fallback, NULL);
+    }
+#endif
+}
+
+static inline void futex_wake_private(atomic_uint *addr) {
+#ifdef __linux__
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+#else
+    (void)addr;
+#endif
+}
+
+static int alloc_parked_slot(void) {
+    for (int i = 0; i < ROCE_MAX_PROXY_SLOTS; i++) {
+        int expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_parked_in_use[i], &expected, 1,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            atomic_store_explicit(&g_parked_words[i], 0u, memory_order_release);
+            int hi = atomic_load_explicit(&g_parked_hi, memory_order_relaxed);
+            while (i + 1 > hi &&
+                   !atomic_compare_exchange_weak_explicit(
+                       &g_parked_hi, &hi, i + 1,
+                       memory_order_release, memory_order_relaxed)) {
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void free_parked_slot(int slot) {
+    if (slot >= 0 && slot < ROCE_MAX_PROXY_SLOTS) {
+        atomic_store_explicit(&g_parked_words[slot], 0u, memory_order_release);
+        atomic_store_explicit(&g_parked_in_use[slot], 0, memory_order_release);
+    }
+}
+
+static void wake_parked_slot(int slot) {
+    if (slot >= 0 && slot < ROCE_MAX_PROXY_SLOTS) {
+        atomic_store_explicit(&g_parked_words[slot], 0u, memory_order_seq_cst);
+        futex_wake_private(&g_parked_words[slot]);
+    }
+}
+
+static void init_host_wake_env(void) {
+    if (!atomic_load_explicit(&g_host_wake_env_checked, memory_order_acquire)) {
+        const char *raw = getenv("SPARKNET_ROCE_HOST_WAKE");
+        if (raw != NULL && raw[0] == '1' && raw[1] == '\0') {
+            atomic_store_explicit(&g_host_wake, 1, memory_order_release);
+        }
+        atomic_store_explicit(&g_host_wake_env_checked, 1, memory_order_release);
+    }
+}
+
+void roce_wake_all(void) {
+    // Increment the monotonic wake epoch with seq_cst before inspecting
+    // g_parked_count. Pairs with each proxy publishing parked=1 and
+    // incrementing g_parked_count (seq_cst) before re-reading g_wake_epoch:
+    // either the proxy observes the new epoch and aborts parking, or this
+    // caller observes g_parked_count > 0 and wakes the parked slot.
+    atomic_fetch_add_explicit(&g_wake_epoch, 1u, memory_order_seq_cst);
+    if (__builtin_expect(
+            atomic_load_explicit(&g_parked_count, memory_order_seq_cst) > 0, 0)) {
+        int hi = atomic_load_explicit(&g_parked_hi, memory_order_acquire);
+        for (int i = 0; i < hi; i++) {
+            if (atomic_exchange_explicit(&g_parked_words[i], 0u, memory_order_seq_cst) != 0u) {
+                futex_wake_private(&g_parked_words[i]);
+            }
+        }
+    }
+}
+
+void roce_set_host_wake(int enabled) {
+    atomic_store_explicit(&g_host_wake_env_checked, 1, memory_order_release);
+    int prev = atomic_exchange_explicit(&g_host_wake, enabled ? 1 : 0, memory_order_seq_cst);
+    if (prev && !enabled) {
+        // Wake any proxy parked indefinitely so it switches to timed fallback.
+        roce_wake_all();
+    }
+}
+
+int roce_get_host_wake(void) {
+    init_host_wake_env();
+    return atomic_load_explicit(&g_host_wake, memory_order_acquire);
+}
+
+void roce_host_busy_enter(void) {
+    atomic_fetch_add_explicit(&g_host_busy, 1, memory_order_seq_cst);
+    roce_wake_all();
+}
+
+void roce_host_busy_exit(void) {
+    int cur = atomic_load_explicit(&g_host_busy, memory_order_acquire);
+    while (cur > 0 &&
+           !atomic_compare_exchange_weak_explicit(
+               &g_host_busy, &cur, cur - 1,
+               memory_order_seq_cst, memory_order_relaxed)) {
+    }
+    if (cur <= 1) {
+        // Start a fresh spin countdown once all GPU steps have drained.
+        atomic_fetch_add_explicit(&g_wake_epoch, 1u, memory_order_seq_cst);
+    }
+}
+
+void roce_host_busy_exit_cb(void *user_data) {
+    (void)user_data;
+    roce_host_busy_exit();
+}
+
+int roce_get_host_busy(void) {
+    return atomic_load_explicit(&g_host_busy, memory_order_acquire);
+}
+
+void roce_host_poll_busy_enter(void) {
+    atomic_fetch_add_explicit(&g_host_poll_busy, 1, memory_order_seq_cst);
+    roce_wake_all();
+}
+
+void roce_host_poll_busy_exit(void) {
+    int cur = atomic_load_explicit(&g_host_poll_busy, memory_order_acquire);
+    while (cur > 0 &&
+           !atomic_compare_exchange_weak_explicit(
+               &g_host_poll_busy, &cur, cur - 1,
+               memory_order_seq_cst, memory_order_relaxed)) {
+    }
+    if (cur <= 1) {
+        roce_wake_all();
+    }
+}
+
+void roce_host_poll_busy_exit_cb(void *user_data) {
+    (void)user_data;
+    roce_host_poll_busy_exit();
+}
+
+int roce_get_host_poll_busy(void) {
+    return atomic_load_explicit(&g_host_poll_busy, memory_order_acquire);
+}
+
+static uint64_t configured_idle_spin_ns(void) {
+    const char *raw = getenv("SPARKNET_ROCE_IDLE_SPIN_MS");
+    if (raw == NULL || raw[0] == '\0') {
+        return ROCE_IDLE_SPIN_DEFAULT_MS * 1000000ull;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long long val = strtoull(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') {
+        return ROCE_IDLE_SPIN_DEFAULT_MS * 1000000ull;
+    }
+    if (val > ROCE_IDLE_SPIN_MAX_MS) {
+        val = ROCE_IDLE_SPIN_MAX_MS;
+    }
+    return (uint64_t)val * 1000000ull;
+}
+
+static uint64_t idle_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t configured_idle_sleep_us(void) {
+    const char *raw = getenv("SPARKNET_ROCE_IDLE_SLEEP_US");
+    if (raw == NULL || raw[0] == '\0') {
+        return ROCE_IDLE_DEEP_DEFAULT_US;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long long val = strtoull(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') {
+        return ROCE_IDLE_DEEP_DEFAULT_US;
+    }
+    if (val > ROCE_IDLE_SLEEP_MAX_US) {
+        return ROCE_IDLE_SLEEP_MAX_US;
+    }
+    return (uint64_t)val;
+}
+
+static int hca_has_outstanding(const roce_hca_t *hca, int world) {
+    for (int p = 0; p < world; p++) {
+        if (hca->outstanding[p] != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int any_hca_outstanding(const roce_hca_t *hcas, int n_hca, int world) {
+    for (int h = 0; h < n_hca; h++) {
+        if (hca_has_outstanding(&hcas[h], world)) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -1152,25 +1450,90 @@ static void *proxy_main(void *arg) {
     // serving process.  The missed-doorbell catch-up below keeps the protocol
     // correct however long the thread is away.
     uint64_t idle = 0;
-    const struct timespec nap = {0, 20000};
+    uint64_t idle_since_ns = 0;
+    const uint64_t max_sleep_us = configured_idle_sleep_us();
+    const uint64_t idle_spin_ns = configured_idle_spin_ns();
+    init_host_wake_env();
+    atomic_uint *parked = (c->parked_slot >= 0) ? &g_parked_words[c->parked_slot] : NULL;
+    uint64_t seen_wake_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
     while (atomic_load_explicit(&c->running, memory_order_relaxed)) {
         uint32_t seq = __atomic_load_n(&ctrl[0], __ATOMIC_ACQUIRE);
         if (seq == c->last_seq) {
             idle++;
-            if (idle % 64 == 0) {
+            if ((idle & 63u) == 0) {
                 for (int h = 0; h < c->n_hca; h++) {
-                    if (drain_cq(c, h) != 0) {
+                    if (hca_has_outstanding(&c->hca[h], c->world) && drain_cq(c, h) != 0) {
                         atomic_store(&c->failed, 1);
                         return NULL;
                     }
                 }
-            }
-            if (idle >= ROCE_IDLE_SPINS) {
-                nanosleep(&nap, NULL);
+                int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
+                if (max_sleep_us > 0 || host_wake) {
+                    uint64_t now = idle_now_ns();
+                    uint64_t cur_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
+                    int spin_busy = atomic_load_explicit(&g_host_busy, memory_order_acquire) > 0;
+                    int poll_busy = !spin_busy &&
+                        atomic_load_explicit(&g_host_poll_busy, memory_order_acquire) > 0;
+                    uint64_t threshold_ns = poll_busy
+                        ? ROCE_POLL_BUSY_SPIN_NS
+                        : idle_spin_ns;
+                    if (cur_epoch != seen_wake_epoch || spin_busy) {
+                        seen_wake_epoch = cur_epoch;
+                        idle_since_ns = now;
+                    } else if (idle_since_ns == 0) {
+                        idle_since_ns = now;
+                    } else if ((now - idle_since_ns) >= threshold_ns &&
+                               !any_hca_outstanding(c->hca, c->n_hca, c->world)) {
+                        if (parked != NULL) {
+                            atomic_store_explicit(parked, 1u, memory_order_seq_cst);
+                            atomic_fetch_add_explicit(&g_parked_count, 1, memory_order_seq_cst);
+                            uint64_t recheck = atomic_load_explicit(&g_wake_epoch, memory_order_seq_cst);
+                            int recheck_spin = atomic_load_explicit(&g_host_busy, memory_order_seq_cst) > 0;
+                            int recheck_poll = !recheck_spin &&
+                                atomic_load_explicit(&g_host_poll_busy, memory_order_seq_cst) > 0;
+                            if (recheck != seen_wake_epoch ||
+                                recheck_spin ||
+                                __atomic_load_n(&ctrl[0], __ATOMIC_ACQUIRE) != c->last_seq ||
+                                !atomic_load_explicit(&c->running, memory_order_acquire)) {
+                                atomic_fetch_sub_explicit(&g_parked_count, 1, memory_order_release);
+                                atomic_store_explicit(parked, 0u, memory_order_release);
+                                seen_wake_epoch = recheck;
+                                idle_since_ns = idle_now_ns();
+                                continue;
+                            }
+                            if (recheck_poll) {
+                                struct timespec ts = {0, (long)(ROCE_POLL_BUSY_SLEEP_US * 1000ull)};
+                                futex_wait_private(parked, 1u, &ts);
+                            } else if (host_wake) {
+                                futex_wait_private(parked, 1u, NULL);
+                            } else {
+                                struct timespec ts = {
+                                    (time_t)(max_sleep_us / 1000000ull),
+                                    (long)((max_sleep_us % 1000000ull) * 1000ull),
+                                };
+                                futex_wait_private(parked, 1u, &ts);
+                            }
+                            atomic_fetch_sub_explicit(&g_parked_count, 1, memory_order_release);
+                            atomic_store_explicit(parked, 0u, memory_order_release);
+                            seen_wake_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
+                            idle = 0;
+                            if (!recheck_poll || seen_wake_epoch != recheck) {
+                                idle_since_ns = idle_now_ns();
+                            }
+                        } else if (max_sleep_us > 0) {
+                            struct timespec nap = {
+                                (time_t)(max_sleep_us / 1000000ull),
+                                (long)((max_sleep_us % 1000000ull) * 1000ull),
+                            };
+                            nanosleep(&nap, NULL);
+                        }
+                    }
+                }
             }
             continue;
         }
         idle = 0;
+        idle_since_ns = 0;
         // The doorbell holds only the newest sequence.  Our kernel for op N
         // completes on the peers' payloads alone, so op N+1 can ring before
         // this thread has seen op N (it slept, or the scheduler moved it).
@@ -1241,11 +1604,14 @@ int roce_start(roce_ctx_t *c) {
         c->last_seq = ctrl[0];
         c->started = 1;
     }
+    c->parked_slot = alloc_parked_slot();
     atomic_store(&c->failed, 0);
     atomic_store(&c->running, 1);
     int rc = pthread_create(&c->thread, NULL, proxy_main, c);
     if (rc != 0) {
         atomic_store(&c->running, 0);
+        free_parked_slot(c->parked_slot);
+        c->parked_slot = -1;
         set_err(c, "pthread_create", rc);
         return -1;
     }
@@ -1254,7 +1620,74 @@ int roce_start(roce_ctx_t *c) {
 
 void roce_stop(roce_ctx_t *c) {
     if (atomic_exchange(&c->running, 0)) {
+        wake_parked_slot(c->parked_slot);
         pthread_join(c->thread, NULL);
+        free_parked_slot(c->parked_slot);
+        c->parked_slot = -1;
+    }
+}
+
+int roce_host_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes, uint64_t timeout_us) {
+    if (c == NULL || !atomic_load_explicit(&c->running, memory_order_acquire)) {
+        return -1;
+    }
+    int single_lane = ((raw_nbytes & ROCE_MODE_SINGLE_LANE) != 0) && !c->mesh_rotate;
+    uint32_t slot = seq & 1u;
+    volatile uint32_t *ctrl = (volatile uint32_t *)(c->region + c->ctrl_off);
+    if (timeout_us > 0) {
+        uint32_t clamped = timeout_us > UINT32_MAX ? UINT32_MAX : (uint32_t)timeout_us;
+        __atomic_store_n(&ctrl[ROCE_CTRL_TIMEOUT_WORD], clamped, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&ctrl[1], raw_nbytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctrl[4 + slot], raw_nbytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctrl[0], seq, __ATOMIC_RELEASE);
+    roce_wake_all();
+
+    const int64_t limit_ns = timeout_us > 0 ? (int64_t)timeout_us * 1000LL : 10000000000LL;
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    const int fl = flag_lanes(c);
+    const int opp = (c->rank + 2) % c->world;
+    for (unsigned spins = 0;; spins++) {
+        if (atomic_load_explicit(&c->failed, memory_order_acquire) ||
+            !atomic_load_explicit(&c->running, memory_order_acquire)) {
+            return -1;
+        }
+        int all_ready = 1;
+        for (int p = 0; p < c->world; p++) {
+            if (p == c->rank) continue;
+            int lanes = single_lane
+                ? ((c->ring4 == 1 && p == opp) ? 2 : 1)
+                : ((c->ring4 == 1 && p == opp) ? (2 * c->n_stripes)
+                                               : peer_width(c->world, c->rank, p, c->n_stripes));
+            for (int l = 0; l < lanes; l++) {
+                uint32_t *f = (uint32_t *)(c->region + c->flag_off +
+                    (((size_t)p * ROCE_SLOTS + slot) * (size_t)fl + (size_t)l) * ROCE_FLAG_STRIDE);
+                if (__atomic_load_n(f, __ATOMIC_ACQUIRE) != seq) {
+                    all_ready = 0;
+                    break;
+                }
+            }
+            if (!all_ready) break;
+        }
+        if (all_ready) {
+#if defined(__aarch64__)
+            __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+            __asm__ volatile("lfence" ::: "memory");
+#else
+            __sync_synchronize();
+#endif
+            return 0;
+        }
+        if ((spins & 4095u) == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((now.tv_sec - start.tv_sec) * 1000000000LL + (now.tv_nsec - start.tv_nsec) >= limit_ns) {
+                __atomic_store_n(&ctrl[2], seq, __ATOMIC_RELEASE);
+                snprintf(c->err, sizeof(c->err), "host collective timed out at seq %u", seq);
+                return -1;
+            }
+        }
     }
 }
 
@@ -1384,7 +1817,7 @@ typedef struct {
     uint8_t route_hca[ROCE_MAX_PEERS][ROCE_MAX_STRIPES];
 } roce_p2p_blob_t;
 
-typedef struct {
+typedef struct roce_p2p_ctx_s {
     int world;
     int rank;
     int n_hca;
@@ -1408,6 +1841,7 @@ typedef struct {
     pthread_t thread;
     atomic_int running;
     atomic_int failed;
+    int parked_slot;
     uint32_t last_tx_seq[ROCE_MAX_PEERS];
     uint32_t last_ack_seq[ROCE_MAX_PEERS];
     uint64_t sends_posted;
@@ -1528,6 +1962,7 @@ static int p2p_open_hca(roce_p2p_ctx_t *c, int h, const char *name,
         p2p_set_err(c, "ibv_create_cq", errno);
         return -1;
     }
+    hca->max_inline_data = ROCE_MAX_INLINE_DATA;
     for (int p = 0; p < c->world; p++) {
         if (p == c->rank) {
             continue;
@@ -1551,11 +1986,14 @@ static int p2p_open_hca(roce_p2p_ctx_t *c, int h, const char *name,
         attr.cap.max_recv_wr = 1;
         attr.cap.max_send_sge = 1;
         attr.cap.max_recv_sge = 1;
-        attr.cap.max_inline_data = 16;
+        attr.cap.max_inline_data = ROCE_MAX_INLINE_DATA;
         hca->qp[p] = ibv_create_qp(hca->pd, &attr);
         if (hca->qp[p] == NULL) {
             p2p_set_err(c, "ibv_create_qp", errno);
             return -1;
+        }
+        if ((uint32_t)attr.cap.max_inline_data < hca->max_inline_data) {
+            hca->max_inline_data = (uint32_t)attr.cap.max_inline_data;
         }
         struct ibv_qp_attr init;
         memset(&init, 0, sizeof(init));
@@ -1727,7 +2165,7 @@ static int p2p_connect_qp(roce_p2p_ctx_t *c, int local_h, int remote_h, int p,
     struct ibv_qp_attr rts;
     memset(&rts, 0, sizeof(rts));
     rts.qp_state = IBV_QPS_RTS;
-    rts.timeout = 14;
+    rts.timeout = configured_qp_timeout();
     rts.retry_cnt = 7;
     rts.rnr_retry = 7;
     rts.sq_psn = 0;
@@ -1869,6 +2307,9 @@ static int p2p_post_stripe(roce_p2p_ctx_t *c, uint32_t seq, int p, uint8_t *send
         data_wr.sg_list = &data_sge;
         data_wr.num_sge = 1;
         data_wr.opcode = IBV_WR_RDMA_WRITE;
+        if (stripe_bytes <= hca->max_inline_data) {
+            data_wr.send_flags = IBV_SEND_INLINE;
+        }
         data_wr.wr.rdma.remote_addr =
             remote + c->recv_off +
             ((uint64_t)remote_pi * ROCE_P2P_SLOTS + slot) * c->slot_bytes +
@@ -1946,6 +2387,7 @@ static int p2p_post_ack(roce_p2p_ctx_t *c, int p, uint32_t ack_seq) {
 static int p2p_place_proxy_thread(roce_p2p_ctx_t *c) {
 #ifdef __linux__
     pthread_setname_np(pthread_self(), "sparknet-p2p");
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
     if (c->proxy_cpu_count > 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
@@ -1960,11 +2402,32 @@ static int p2p_place_proxy_thread(roce_p2p_ctx_t *c) {
             return -1;
         }
     }
+    apply_proxy_rt_prio();
     int cpu = sched_getcpu();
     c->proxy_cpu_observed_plus1 = cpu >= 0 ? cpu + 1 : 0;
 #else
     (void)c;
 #endif
+    return 0;
+}
+
+static int p2p_has_pending_doorbell(const roce_p2p_ctx_t *c) {
+    for (int p = 0; p < c->world; p++) {
+        if (p == c->rank) {
+            continue;
+        }
+        int pi = p2p_peer_slot(c->rank, p);
+        volatile uint32_t *ack_ctrl =
+            (volatile uint32_t *)(c->region + c->ack_ctrl_off + (size_t)pi * ROCE_FLAG_STRIDE);
+        if (__atomic_load_n(&ack_ctrl[0], __ATOMIC_ACQUIRE) != c->last_ack_seq[pi]) {
+            return 1;
+        }
+        volatile uint32_t *tx_ctrl =
+            (volatile uint32_t *)(c->region + c->tx_ctrl_off + (size_t)pi * ROCE_FLAG_STRIDE);
+        if (__atomic_load_n(&tx_ctrl[0], __ATOMIC_ACQUIRE) != c->last_tx_seq[pi]) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -1975,7 +2438,12 @@ static void *p2p_proxy_main(void *arg) {
         return NULL;
     }
     uint64_t idle = 0;
-    const struct timespec nap = {0, 20000};
+    uint64_t idle_since_ns = 0;
+    const uint64_t max_sleep_us = configured_idle_sleep_us();
+    const uint64_t idle_spin_ns = configured_idle_spin_ns();
+    init_host_wake_env();
+    atomic_uint *parked = (c->parked_slot >= 0) ? &g_parked_words[c->parked_slot] : NULL;
+    uint64_t seen_wake_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
     while (atomic_load_explicit(&c->running, memory_order_relaxed)) {
         int did_work = 0;
         for (int p = 0; p < c->world; p++) {
@@ -2021,6 +2489,7 @@ static void *p2p_proxy_main(void *arg) {
         }
         if (did_work) {
             idle = 0;
+            idle_since_ns = 0;
             for (int h = 0; h < c->n_hca; h++) {
                 if (p2p_drain_cq(c, h) != 0) {
                     atomic_store(&c->failed, 1);
@@ -2029,16 +2498,75 @@ static void *p2p_proxy_main(void *arg) {
             }
         } else {
             idle++;
-            if (idle % 64 == 0) {
+            if ((idle & 63u) == 0) {
                 for (int h = 0; h < c->n_hca; h++) {
-                    if (p2p_drain_cq(c, h) != 0) {
+                    if (hca_has_outstanding(&c->hca[h], c->world) && p2p_drain_cq(c, h) != 0) {
                         atomic_store(&c->failed, 1);
                         return NULL;
                     }
                 }
-            }
-            if (idle >= ROCE_IDLE_SPINS) {
-                nanosleep(&nap, NULL);
+                int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
+                if (max_sleep_us > 0 || host_wake) {
+                    uint64_t now = idle_now_ns();
+                    uint64_t cur_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
+                    int spin_busy = atomic_load_explicit(&g_host_busy, memory_order_acquire) > 0;
+                    int poll_busy = !spin_busy &&
+                        atomic_load_explicit(&g_host_poll_busy, memory_order_acquire) > 0;
+                    uint64_t threshold_ns = poll_busy
+                        ? ROCE_POLL_BUSY_SPIN_NS
+                        : idle_spin_ns;
+                    if (cur_epoch != seen_wake_epoch || spin_busy) {
+                        seen_wake_epoch = cur_epoch;
+                        idle_since_ns = now;
+                    } else if (idle_since_ns == 0) {
+                        idle_since_ns = now;
+                    } else if ((now - idle_since_ns) >= threshold_ns &&
+                               !any_hca_outstanding(c->hca, c->n_hca, c->world)) {
+                        if (parked != NULL) {
+                            atomic_store_explicit(parked, 1u, memory_order_seq_cst);
+                            atomic_fetch_add_explicit(&g_parked_count, 1, memory_order_seq_cst);
+                            uint64_t recheck = atomic_load_explicit(&g_wake_epoch, memory_order_seq_cst);
+                            int recheck_spin = atomic_load_explicit(&g_host_busy, memory_order_seq_cst) > 0;
+                            int recheck_poll = !recheck_spin &&
+                                atomic_load_explicit(&g_host_poll_busy, memory_order_seq_cst) > 0;
+                            if (recheck != seen_wake_epoch ||
+                                recheck_spin ||
+                                p2p_has_pending_doorbell(c) ||
+                                !atomic_load_explicit(&c->running, memory_order_acquire)) {
+                                atomic_fetch_sub_explicit(&g_parked_count, 1, memory_order_release);
+                                atomic_store_explicit(parked, 0u, memory_order_release);
+                                seen_wake_epoch = recheck;
+                                idle_since_ns = idle_now_ns();
+                                continue;
+                            }
+                            if (recheck_poll) {
+                                struct timespec ts = {0, (long)(ROCE_POLL_BUSY_SLEEP_US * 1000ull)};
+                                futex_wait_private(parked, 1u, &ts);
+                            } else if (host_wake) {
+                                futex_wait_private(parked, 1u, NULL);
+                            } else {
+                                struct timespec ts = {
+                                    (time_t)(max_sleep_us / 1000000ull),
+                                    (long)((max_sleep_us % 1000000ull) * 1000ull),
+                                };
+                                futex_wait_private(parked, 1u, &ts);
+                            }
+                            atomic_fetch_sub_explicit(&g_parked_count, 1, memory_order_release);
+                            atomic_store_explicit(parked, 0u, memory_order_release);
+                            seen_wake_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
+                            idle = 0;
+                            if (!recheck_poll || seen_wake_epoch != recheck) {
+                                idle_since_ns = idle_now_ns();
+                            }
+                        } else if (max_sleep_us > 0) {
+                            struct timespec nap = {
+                                (time_t)(max_sleep_us / 1000000ull),
+                                (long)((max_sleep_us % 1000000ull) * 1000ull),
+                            };
+                            nanosleep(&nap, NULL);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2064,11 +2592,14 @@ int roce_p2p_start(roce_p2p_ctx_t *c) {
         }
         c->started = 1;
     }
+    c->parked_slot = alloc_parked_slot();
     atomic_store(&c->failed, 0);
     atomic_store(&c->running, 1);
     int rc = pthread_create(&c->thread, NULL, p2p_proxy_main, c);
     if (rc != 0) {
         atomic_store(&c->running, 0);
+        free_parked_slot(c->parked_slot);
+        c->parked_slot = -1;
         p2p_set_err(c, "pthread_create", rc);
         return -1;
     }
@@ -2077,7 +2608,10 @@ int roce_p2p_start(roce_p2p_ctx_t *c) {
 
 void roce_p2p_stop(roce_p2p_ctx_t *c) {
     if (atomic_exchange(&c->running, 0)) {
+        wake_parked_slot(c->parked_slot);
         pthread_join(c->thread, NULL);
+        free_parked_slot(c->parked_slot);
+        c->parked_slot = -1;
     }
 }
 

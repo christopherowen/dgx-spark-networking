@@ -36,7 +36,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from ._kernels import PACK_BYTES, P2PLaunch, kernel_setting_problems, p2p_recv_launcher, p2p_send_launcher
-from ._proxy import P2PLayout, P2PProxy, load as _load_proxy_library
+from ._proxy import P2PLayout, P2PProxy, load as _load_proxy_library, wake_all as _wake_proxies
 from .runtime import (
     API_VERSION,
     CTRL_TIMEOUT_WORD,
@@ -484,6 +484,7 @@ class RoceOneshotP2P:
             elif current != self._capture_stream:
                 raise RuntimeError("RoCE P2P operations must all be captured on one stream")
             return
+        _wake_proxies()
         if self._last_stream is not None and current != self._last_stream:
             current.wait_event(self._stream_event)
 
