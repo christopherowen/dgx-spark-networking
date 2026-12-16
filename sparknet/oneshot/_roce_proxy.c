@@ -2767,13 +2767,13 @@ void roce_p2p_destroy(roce_p2p_ctx_t *c) {
 
 #define ROCE_MESH_ABI_VERSION 1u
 #define ROCE_MESH_WORLD 4
-#define ROCE_MESH_RELAY_SLOTS 32u
-#define ROCE_MESH_RELAY_CHUNK (128u * 1024u)
+#define ROCE_MESH_RELAY_SLOTS 64u
+#define ROCE_MESH_RELAY_CHUNK (64u * 1024u)
 #define ROCE_MESH_CTRL_SLOTS 64u
 #define ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
 #define ROCE_MESH_CTRL_TRAILER_OFF 4080u
-#define ROCE_MESH_SEND_DEPTH 256
+#define ROCE_MESH_SEND_DEPTH 512
 #define ROCE_MESH_INTERNAL_WR_ID UINT64_MAX
 #define ROCE_MESH_CREDIT_WR_ID (UINT64_MAX - 1ull)
 #define ROCE_MESH_CTRL_FWD_WR_ID (UINT64_MAX - 2ull)
@@ -3338,6 +3338,7 @@ static void *mesh_relay_main(void *arg) {
     uint64_t rx_seq[2] = {1u, 1u};
     uint64_t fwd_done_seq[2] = {0u, 0u};
     uint64_t last_credit_sent[2] = {0u, 0u};
+    uint64_t hop2_sig_pending[2] = {0u, 0u};
     uint32_t ctrl_fwd_seq = 0u;
     uint64_t idle_spin_ns = configured_idle_spin_ns();
     uint64_t idle_since_ns = 0u;
@@ -3408,6 +3409,7 @@ static void *mesh_relay_main(void *arg) {
                         atomic_store_explicit(&m->failed, 1, memory_order_release);
                         return NULL;
                     }
+                    hop2_sig_pending[out_dir]++;
                     m->relay_chunks_forwarded++;
                 }
                 rx_seq[s]++;
@@ -3463,6 +3465,7 @@ static void *mesh_relay_main(void *arg) {
                         atomic_store_explicit(&m->failed, 1, memory_order_release);
                         return NULL;
                     }
+                    hop2_sig_pending[out_dir]++;
                     ctrl_fwd_seq++;
                     did_work = 1;
                 }
@@ -3471,32 +3474,37 @@ static void *mesh_relay_main(void *arg) {
 
         /* 3. Reap hop-2 completions and return flow-control credits to hop-1 origin. */
         for (int s = 0; s < 2; s++) {
-            struct ibv_wc wcs[16];
-            int n = ibv_poll_cq(m->dir_relay_hop2_cq[s], 16, wcs);
-            if (n < 0) {
-                mesh_set_err(m, "ibv_poll_cq(relay_hop2)", errno);
-                atomic_store_explicit(&m->failed, 1, memory_order_release);
-                return NULL;
-            }
-            for (int i = 0; i < n; i++) {
-                if (wcs[i].status != IBV_WC_SUCCESS) {
-                    snprintf(m->err, sizeof(m->err), "relay_hop2 WC error %d (%s)",
-                             wcs[i].status, ibv_wc_status_str(wcs[i].status));
+            if (hop2_sig_pending[s] > 0u) {
+                struct ibv_wc wcs[16];
+                int n = ibv_poll_cq(m->dir_relay_hop2_cq[s], 16, wcs);
+                if (n < 0) {
+                    mesh_set_err(m, "ibv_poll_cq(relay_hop2)", errno);
                     atomic_store_explicit(&m->failed, 1, memory_order_release);
                     return NULL;
                 }
-                if (wcs[i].wr_id != ROCE_MESH_CREDIT_WR_ID &&
-                    wcs[i].wr_id != ROCE_MESH_CTRL_FWD_WR_ID &&
-                    wcs[i].wr_id != ROCE_MESH_INTERNAL_WR_ID) {
-                    if (wcs[i].wr_id > fwd_done_seq[s]) {
-                        fwd_done_seq[s] = wcs[i].wr_id;
-                    }
+                if (n > 0) {
+                    hop2_sig_pending[s] -= (uint64_t)n;
                 }
-                did_work = 1;
+                for (int i = 0; i < n; i++) {
+                    if (wcs[i].status != IBV_WC_SUCCESS) {
+                        snprintf(m->err, sizeof(m->err), "relay_hop2 WC error %d (%s)",
+                                 wcs[i].status, ibv_wc_status_str(wcs[i].status));
+                        atomic_store_explicit(&m->failed, 1, memory_order_release);
+                        return NULL;
+                    }
+                    if (wcs[i].wr_id != ROCE_MESH_CREDIT_WR_ID &&
+                        wcs[i].wr_id != ROCE_MESH_CTRL_FWD_WR_ID &&
+                        wcs[i].wr_id != ROCE_MESH_INTERNAL_WR_ID) {
+                        if (wcs[i].wr_id > fwd_done_seq[s]) {
+                            fwd_done_seq[s] = wcs[i].wr_id;
+                        }
+                    }
+                    did_work = 1;
+                }
             }
             uint64_t done = fwd_done_seq[s];
             uint64_t sent = last_credit_sent[s];
-            if (done > sent && (done - sent >= 4u || done == rx_seq[s] - 1u)) {
+            if (done > sent && (done - sent >= 8u || done == rx_seq[s] - 1u)) {
                 int in_dir = s ^ 1;
                 int in_peer = m->dir_peer[in_dir];
                 uint64_t cval = done;
@@ -3520,6 +3528,7 @@ static void *mesh_relay_main(void *arg) {
                     atomic_store_explicit(&m->failed, 1, memory_order_release);
                     return NULL;
                 }
+                hop2_sig_pending[in_dir]++;
                 last_credit_sent[s] = done;
                 did_work = 1;
             }
@@ -3690,7 +3699,8 @@ int roce_mesh_post_direct_write(
             wr_desc.sg_list = &sge_desc;
             wr_desc.num_sge = 1;
             wr_desc.opcode = IBV_WR_RDMA_WRITE;
-            wr_desc.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+            wr_desc.send_flags = IBV_SEND_INLINE |
+                ((is_last || (rseq & 3u) == 0u) ? IBV_SEND_SIGNALED : 0);
             wr_desc.wr.rdma.remote_addr =
                 m->peer_aux_addr[nb] + m->relay_desc_off +
                 ((size_t)dir * ROCE_MESH_RELAY_SLOTS + rslot) * sizeof(roce_mesh_relay_desc_t);
