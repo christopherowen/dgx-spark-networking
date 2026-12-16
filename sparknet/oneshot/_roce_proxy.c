@@ -2752,3 +2752,1269 @@ void roce_p2p_destroy(roce_p2p_ctx_t *c) {
     }
     free(c);
 }
+
+/* ============================================================================
+ * Direct-MR 4-node RoCE mesh (roce_mesh_t)
+ *
+ * Exposes arbitrary-offset Direct-MR RDMA_WRITE + inline 8-byte flag into a
+ * caller-owned GPU-visible slab plus an RDMA control broadcast channel:
+ *   - ring4 == 1: 1-hop direct RDMA to CW ((r+1)&3) and CCW ((r+3)&3) on
+ *     dedicated per-rail QPs, plus 2-hop cut-through 512 KiB pipelined dual-path
+ *     relay to the opposite rank (r^2): rail 0 via CW, rail 1 via CCW.
+ *   - ring4 == 0: 1-hop direct RDMA to all 3 peers across up to 2 rails.
+ * Every QP has a single owner thread (no locks on the hot path).
+ * ============================================================================ */
+
+#define ROCE_MESH_ABI_VERSION 1u
+#define ROCE_MESH_WORLD 4
+#define ROCE_MESH_RELAY_SLOTS 16u
+#define ROCE_MESH_RELAY_CHUNK (512u * 1024u)
+#define ROCE_MESH_CTRL_SLOTS 64u
+#define ROCE_MESH_CTRL_SLOT_BYTES 4096u
+#define ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
+#define ROCE_MESH_CTRL_TRAILER_OFF 4080u
+#define ROCE_MESH_SEND_DEPTH 256
+#define ROCE_MESH_INTERNAL_WR_ID UINT64_MAX
+#define ROCE_MESH_CREDIT_WR_ID (UINT64_MAX - 1ull)
+#define ROCE_MESH_CTRL_FWD_WR_ID (UINT64_MAX - 2ull)
+#define ROCE_MESH_DONE_RING_CAP 256u
+#define ROCE_MESH_DESC_WIRE_BYTES 48u
+
+typedef struct {
+    uint64_t seq_head;
+    uint64_t remote_data_off;
+    uint64_t remote_flag_off;
+    uint64_t flag_val;
+    uint32_t data_bytes;
+    uint32_t flags; /* bit 0: has_flag */
+    uint64_t seq_tail;
+    uint64_t pad[2];
+} roce_mesh_relay_desc_t;
+
+_Static_assert(sizeof(roce_mesh_relay_desc_t) == 64, "roce_mesh_relay_desc_t must be 64 bytes");
+
+typedef struct {
+    uint32_t abi, world, rank, ring4;
+    uint64_t slab_addr, slab_bytes;
+    uint64_t aux_addr, aux_bytes;
+    uint8_t n_hca, n_stripes, pad0[2];
+    uint32_t slab_rkey[ROCE_MAX_LOCAL_HCAS];
+    uint32_t aux_rkey[ROCE_MAX_LOCAL_HCAS];
+    uint16_t lid[ROCE_MAX_LOCAL_HCAS];
+    uint8_t gid[ROCE_MAX_LOCAL_HCAS][16];
+    uint32_t mtu[ROCE_MAX_LOCAL_HCAS];
+    /* ring4==1: indexed by dir (0=CW, 1=CCW). */
+    uint8_t dir_hca[2];
+    uint32_t dir_direct_qpn[2][2];
+    uint32_t dir_relay_hop1_qpn[2];
+    uint32_t dir_relay_hop2_qpn[2];
+    uint32_t dir_ctrl_qpn[2];
+    /* ring4==0: indexed by peer (0..3) and rail (0..1). */
+    uint8_t sw_hca[ROCE_MESH_WORLD][2];
+    uint32_t sw_direct_qpn[ROCE_MESH_WORLD][2];
+    uint32_t sw_ctrl_qpn[ROCE_MESH_WORLD];
+} roce_mesh_blob_t;
+
+typedef struct {
+    struct ibv_context *ctx;
+    struct ibv_pd *pd;
+    struct ibv_mr *slab_mr;
+    struct ibv_mr *aux_mr;
+    uint16_t lid;
+    union ibv_gid gid;
+    int gid_index;
+    enum ibv_mtu mtu;
+    uint32_t max_inline_data;
+} roce_mesh_hca_t;
+
+typedef struct roce_mesh {
+    int rank, world, ring4, n_hca, n_stripes, traffic_class;
+    void *slab_ptr;
+    size_t slab_bytes;
+    uint8_t *aux_buf;
+    size_t aux_bytes;
+    size_t ctrl_rx_off;
+    size_t ctrl_tx_off;
+    size_t ctrl_fwd_off;
+    size_t relay_desc_off;
+    size_t relay_credit_off;
+    size_t relay_data_off;
+
+    roce_mesh_hca_t hca[ROCE_MAX_LOCAL_HCAS];
+
+    /* Peer remote memory keys & addresses (indexed by peer rank 0..3). */
+    uint64_t peer_slab_addr[ROCE_MESH_WORLD];
+    uint64_t peer_slab_bytes[ROCE_MESH_WORLD];
+    uint64_t peer_aux_addr[ROCE_MESH_WORLD];
+    uint32_t peer_slab_rkey[ROCE_MESH_WORLD][2];
+    uint32_t peer_aux_rkey[ROCE_MESH_WORLD];
+
+    /* ring4 == 1 QPs & CQs (dir 0 = CW = (r+1)&3, dir 1 = CCW = (r+3)&3). */
+    int dir_peer[2];
+    int dir_hca[2];
+    struct ibv_cq *dir_direct_cq[2][2];
+    struct ibv_qp *dir_direct_qp[2][2];
+    struct ibv_cq *dir_relay_hop1_cq[2];
+    struct ibv_qp *dir_relay_hop1_qp[2];
+    struct ibv_cq *dir_relay_hop2_cq[2];
+    struct ibv_qp *dir_relay_hop2_qp[2];
+    struct ibv_cq *dir_ctrl_cq[2];
+    struct ibv_qp *dir_ctrl_qp[2];
+
+    /* ring4 == 0 QPs & CQs (indexed by peer 0..3 and rail 0..1). */
+    int sw_hca[ROCE_MESH_WORLD][2];
+    struct ibv_cq *sw_direct_cq[ROCE_MESH_WORLD][2];
+    struct ibv_qp *sw_direct_qp[ROCE_MESH_WORLD][2];
+    struct ibv_cq *sw_ctrl_cq[ROCE_MESH_WORLD];
+    struct ibv_qp *sw_ctrl_qp[ROCE_MESH_WORLD];
+
+    /* Relay hop-1 sender state (owned ONLY by caller's proxy thread). */
+    uint64_t relay_tx_seq[2];
+    uint64_t relay_done_ring[2][ROCE_MESH_DONE_RING_CAP];
+    uint32_t relay_done_head[2];
+    uint32_t relay_done_tail[2];
+
+    /* Ctrl sender completion cache (owned ONLY by rank 0 main thread). */
+    uint32_t ctrl_done_seq[ROCE_MESH_WORLD];
+    int ctrl_done_valid[ROCE_MESH_WORLD];
+
+    /* Relay thread state (ring4 == 1). */
+    uint64_t proxy_cpu_mask[ROCE_CPU_WORDS];
+    int proxy_cpu_count;
+    int proxy_cpu_observed_plus1;
+    int claimed_fast_cpu_plus1;
+    pthread_t relay_thread;
+    atomic_int running;
+    atomic_int failed;
+    uint64_t direct_writes_posted;
+    uint64_t relay_chunks_forwarded;
+    uint64_t ctrl_sends_posted;
+    char err[256];
+} roce_mesh_t;
+
+void roce_mesh_destroy(roce_mesh_t *m);
+
+static void mesh_set_err(roce_mesh_t *m, const char *what, int e) {
+    if (e != 0) {
+        snprintf(m->err, sizeof(m->err), "%s: %s", what, strerror(e));
+    } else {
+        snprintf(m->err, sizeof(m->err), "%s", what);
+    }
+}
+
+static int mesh_create_rc_qp(roce_mesh_t *m, int h, int cq_depth,
+                             struct ibv_cq **cq_out, struct ibv_qp **qp_out) {
+    roce_mesh_hca_t *hca = &m->hca[h];
+    struct ibv_cq *cq = ibv_create_cq(hca->ctx, cq_depth, NULL, NULL, 0);
+    if (!cq) {
+        mesh_set_err(m, "ibv_create_cq(mesh)", errno);
+        return -1;
+    }
+    struct ibv_qp_init_attr qa;
+    memset(&qa, 0, sizeof(qa));
+    qa.send_cq = cq;
+    qa.recv_cq = cq;
+    qa.qp_type = IBV_QPT_RC;
+    qa.cap.max_send_wr = ROCE_MESH_SEND_DEPTH;
+    qa.cap.max_recv_wr = 1;
+    qa.cap.max_send_sge = 1;
+    qa.cap.max_recv_sge = 1;
+    qa.cap.max_inline_data = ROCE_MAX_INLINE_DATA;
+    struct ibv_qp *qp = ibv_create_qp(hca->pd, &qa);
+    if (!qp) {
+        ibv_destroy_cq(cq);
+        mesh_set_err(m, "ibv_create_qp(mesh)", errno);
+        return -1;
+    }
+    if (qa.cap.max_inline_data > 0 &&
+        (hca->max_inline_data == 0 || (uint32_t)qa.cap.max_inline_data < hca->max_inline_data)) {
+        hca->max_inline_data = (uint32_t)qa.cap.max_inline_data;
+    }
+    struct ibv_qp_attr init;
+    memset(&init, 0, sizeof(init));
+    init.qp_state = IBV_QPS_INIT;
+    init.pkey_index = 0;
+    init.port_num = ROCE_PORT;
+    init.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+    int rc = ibv_modify_qp(qp, &init,
+                           IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+    if (rc != 0) {
+        ibv_destroy_qp(qp);
+        ibv_destroy_cq(cq);
+        mesh_set_err(m, "ibv_modify_qp(INIT,mesh)", rc);
+        return -1;
+    }
+    *cq_out = cq;
+    *qp_out = qp;
+    return 0;
+}
+
+static int mesh_connect_rc_qp(roce_mesh_t *m, struct ibv_qp *qp, int local_h,
+                              const roce_mesh_blob_t *peer, int remote_h, uint32_t dest_qpn) {
+    roce_mesh_hca_t *hca = &m->hca[local_h];
+    struct ibv_qp_attr rtr;
+    memset(&rtr, 0, sizeof(rtr));
+    rtr.qp_state = IBV_QPS_RTR;
+    rtr.path_mtu = (enum ibv_mtu)(peer->mtu[remote_h] < (uint32_t)hca->mtu
+                                      ? peer->mtu[remote_h]
+                                      : (uint32_t)hca->mtu);
+    rtr.dest_qp_num = dest_qpn;
+    rtr.rq_psn = 0;
+    rtr.max_dest_rd_atomic = 1;
+    rtr.min_rnr_timer = 12;
+    rtr.ah_attr.is_global = 1;
+    rtr.ah_attr.dlid = peer->lid[remote_h];
+    rtr.ah_attr.sl = 0;
+    rtr.ah_attr.src_path_bits = 0;
+    rtr.ah_attr.port_num = ROCE_PORT;
+    memcpy(rtr.ah_attr.grh.dgid.raw, peer->gid[remote_h], 16);
+    rtr.ah_attr.grh.sgid_index = (uint8_t)hca->gid_index;
+    rtr.ah_attr.grh.hop_limit = 64;
+    rtr.ah_attr.grh.traffic_class = (uint8_t)m->traffic_class;
+    int rc = ibv_modify_qp(qp, &rtr,
+                           IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                               IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
+    if (rc != 0) {
+        mesh_set_err(m, "ibv_modify_qp(RTR,mesh)", rc);
+        return -1;
+    }
+    struct ibv_qp_attr rts;
+    memset(&rts, 0, sizeof(rts));
+    rts.qp_state = IBV_QPS_RTS;
+    rts.timeout = configured_qp_timeout();
+    rts.retry_cnt = 7;
+    rts.rnr_retry = 7;
+    rts.sq_psn = 0;
+    rts.max_rd_atomic = 1;
+    rc = ibv_modify_qp(qp, &rts,
+                       IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                           IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC);
+    if (rc != 0) {
+        mesh_set_err(m, "ibv_modify_qp(RTS,mesh)", rc);
+        return -1;
+    }
+    return 0;
+}
+
+static int mesh_open_hca(roce_mesh_t *m, int h, const char *name,
+                         uint32_t gid_network, int gid_prefix) {
+    int num = 0;
+    struct ibv_device **list = ibv_get_device_list(&num);
+    if (!list) {
+        mesh_set_err(m, "ibv_get_device_list", errno);
+        return -1;
+    }
+    struct ibv_device *dev = NULL;
+    for (int i = 0; i < num; i++) {
+        if (strcmp(ibv_get_device_name(list[i]), name) == 0) {
+            dev = list[i];
+            break;
+        }
+    }
+    if (!dev) {
+        ibv_free_device_list(list);
+        snprintf(m->err, sizeof(m->err), "RDMA device %s not found", name);
+        return -1;
+    }
+    roce_mesh_hca_t *hca = &m->hca[h];
+    hca->ctx = ibv_open_device(dev);
+    ibv_free_device_list(list);
+    if (!hca->ctx) {
+        mesh_set_err(m, "ibv_open_device", errno);
+        return -1;
+    }
+    struct ibv_port_attr port;
+    if (ibv_query_port(hca->ctx, ROCE_PORT, &port) != 0) {
+        mesh_set_err(m, "ibv_query_port", errno);
+        return -1;
+    }
+    if (port.state != IBV_PORT_ACTIVE) {
+        snprintf(m->err, sizeof(m->err), "RDMA device %s port %d not active", name, ROCE_PORT);
+        return -1;
+    }
+    hca->lid = port.lid;
+    hca->mtu = port.active_mtu;
+    roce_hca_t tmp_gid;
+    memset(&tmp_gid, 0, sizeof(tmp_gid));
+    tmp_gid.ctx = hca->ctx;
+    if (select_gid_into(&tmp_gid, m->err, sizeof(m->err), name, port.gid_tbl_len,
+                        gid_network, gid_prefix) != 0) {
+        return -1;
+    }
+    hca->gid = tmp_gid.gid;
+    hca->gid_index = tmp_gid.gid_index;
+    hca->pd = ibv_alloc_pd(hca->ctx);
+    if (!hca->pd) {
+        mesh_set_err(m, "ibv_alloc_pd", errno);
+        return -1;
+    }
+    const int acc = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+    hca->slab_mr = ibv_reg_mr(hca->pd, m->slab_ptr, m->slab_bytes, acc);
+    if (!hca->slab_mr) {
+        mesh_set_err(m, "ibv_reg_mr(slab)", errno);
+        return -1;
+    }
+    hca->aux_mr = ibv_reg_mr(hca->pd, m->aux_buf, m->aux_bytes, acc);
+    if (!hca->aux_mr) {
+        mesh_set_err(m, "ibv_reg_mr(aux)", errno);
+        return -1;
+    }
+    hca->max_inline_data = ROCE_MAX_INLINE_DATA;
+    return 0;
+}
+
+int roce_mesh_abi_version(void) { return (int)ROCE_MESH_ABI_VERSION; }
+int roce_mesh_blob_size(void) { return (int)sizeof(roce_mesh_blob_t); }
+
+roce_mesh_t *roce_mesh_create(
+    int rank, int world, int ring4,
+    void *slab_ptr, size_t slab_bytes,
+    int n_hca, const char *const *hca_names,
+    const uint32_t *gid_networks, const int *gid_prefixes,
+    int n_stripes, const int *route_hca, int traffic_class,
+    void *out_blob, char *err_buf, size_t err_cap
+) {
+    if (world != ROCE_MESH_WORLD || rank < 0 || rank >= world ||
+        !slab_ptr || slab_bytes == 0 || !out_blob ||
+        n_hca < 1 || n_hca > ROCE_MAX_LOCAL_HCAS || !hca_names ||
+        !gid_networks || !gid_prefixes || !route_hca ||
+        n_stripes < 1 || n_stripes > 2) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "invalid roce_mesh_create args");
+        return NULL;
+    }
+    if (ring4 != 0 && ring4 != 1) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "roce_mesh ring4 must be 0 or 1");
+        return NULL;
+    }
+    roce_mesh_t *m = (roce_mesh_t *)calloc(1, sizeof(*m));
+    if (!m) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "calloc(roce_mesh_t) failed");
+        return NULL;
+    }
+    m->rank = rank;
+    m->world = world;
+    m->ring4 = ring4;
+    m->n_hca = n_hca;
+    m->n_stripes = n_stripes;
+    m->traffic_class = traffic_class;
+    m->slab_ptr = slab_ptr;
+    m->slab_bytes = slab_bytes;
+    m->dir_peer[0] = (rank + 1) & 3; /* CW */
+    m->dir_peer[1] = (rank + 3) & 3; /* CCW */
+
+    m->ctrl_rx_off = 0u;
+    m->ctrl_tx_off = m->ctrl_rx_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
+    m->ctrl_fwd_off = m->ctrl_tx_off + 3u * ROCE_MESH_CTRL_SLOT_BYTES;
+    size_t off = m->ctrl_fwd_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
+    if (ring4 == 1) {
+        m->relay_desc_off = off;
+        off += 4096u;
+        m->relay_credit_off = off;
+        off += 4096u;
+        m->relay_data_off = off;
+        off += 2u * (size_t)ROCE_MESH_RELAY_SLOTS * ROCE_MESH_RELAY_CHUNK;
+    }
+    m->aux_bytes = off;
+    void *aux_ptr = NULL;
+    if (posix_memalign(&aux_ptr, 4096, m->aux_bytes) != 0 || !aux_ptr) {
+        snprintf(m->err, sizeof(m->err), "posix_memalign(aux %zu B) failed", m->aux_bytes);
+        goto fail;
+    }
+    memset(aux_ptr, 0, m->aux_bytes);
+    m->aux_buf = (uint8_t *)aux_ptr;
+
+    if (ring4 == 1) {
+        const char *cpu_env = getenv("SPARKNET_ROCE_MESH_RELAY_CPU");
+        if (!cpu_env || !cpu_env[0]) cpu_env = getenv("SPARKNET_ROCE_PROXY_CPU");
+        if (!cpu_env || !cpu_env[0]) cpu_env = "fast";
+        int ncpu = resolve_proxy_cpus_claimed(cpu_env, m->proxy_cpu_mask,
+                                              &m->claimed_fast_cpu_plus1,
+                                              m->err, sizeof(m->err));
+        if (ncpu < 0) goto fail;
+        m->proxy_cpu_count = ncpu;
+    }
+
+    for (int h = 0; h < n_hca; h++) {
+        if (mesh_open_hca(m, h, hca_names[h], gid_networks[h], gid_prefixes[h]) != 0) {
+            goto fail;
+        }
+    }
+
+    roce_mesh_blob_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.abi = ROCE_MESH_ABI_VERSION;
+    blob.world = (uint32_t)world;
+    blob.rank = (uint32_t)rank;
+    blob.ring4 = (uint32_t)ring4;
+    blob.slab_addr = (uint64_t)(uintptr_t)slab_ptr;
+    blob.slab_bytes = (uint64_t)slab_bytes;
+    blob.aux_addr = (uint64_t)(uintptr_t)m->aux_buf;
+    blob.aux_bytes = (uint64_t)m->aux_bytes;
+    blob.n_hca = (uint8_t)n_hca;
+    blob.n_stripes = (uint8_t)n_stripes;
+    for (int h = 0; h < n_hca; h++) {
+        blob.slab_rkey[h] = m->hca[h].slab_mr->rkey;
+        blob.aux_rkey[h] = m->hca[h].aux_mr->rkey;
+        blob.lid[h] = m->hca[h].lid;
+        memcpy(blob.gid[h], m->hca[h].gid.raw, 16);
+        blob.mtu[h] = (uint32_t)m->hca[h].mtu;
+    }
+
+    if (ring4 == 1) {
+        for (int dir = 0; dir < 2; dir++) {
+            int p = m->dir_peer[dir];
+            int h = route_hca[p * n_stripes + 0];
+            if (h < 0 || h >= n_hca) {
+                snprintf(m->err, sizeof(m->err), "invalid ring4 neighbor HCA %d for peer %d", h, p);
+                goto fail;
+            }
+            m->dir_hca[dir] = h;
+            blob.dir_hca[dir] = (uint8_t)h;
+            for (int r = 0; r < 2; r++) {
+                if (mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH * 2,
+                                      &m->dir_direct_cq[dir][r], &m->dir_direct_qp[dir][r]) != 0) {
+                    goto fail;
+                }
+                blob.dir_direct_qpn[dir][r] = m->dir_direct_qp[dir][r]->qp_num;
+            }
+            if (mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH * 2,
+                                  &m->dir_relay_hop1_cq[dir], &m->dir_relay_hop1_qp[dir]) != 0 ||
+                mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH * 2,
+                                  &m->dir_relay_hop2_cq[dir], &m->dir_relay_hop2_qp[dir]) != 0 ||
+                mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH,
+                                  &m->dir_ctrl_cq[dir], &m->dir_ctrl_qp[dir]) != 0) {
+                goto fail;
+            }
+            blob.dir_relay_hop1_qpn[dir] = m->dir_relay_hop1_qp[dir]->qp_num;
+            blob.dir_relay_hop2_qpn[dir] = m->dir_relay_hop2_qp[dir]->qp_num;
+            blob.dir_ctrl_qpn[dir] = m->dir_ctrl_qp[dir]->qp_num;
+        }
+    } else {
+        for (int p = 0; p < world; p++) {
+            if (p == rank) continue;
+            for (int r = 0; r < 2; r++) {
+                int lane = (r < n_stripes) ? r : 0;
+                int h = route_hca[p * n_stripes + lane];
+                if (h < 0 || h >= n_hca) {
+                    snprintf(m->err, sizeof(m->err), "invalid switched HCA %d for peer %d rail %d", h, p, r);
+                    goto fail;
+                }
+                m->sw_hca[p][r] = h;
+                blob.sw_hca[p][r] = (uint8_t)h;
+                if (mesh_create_rc_qp(m, h, ROCE_MESH_SEND_DEPTH * 2,
+                                      &m->sw_direct_cq[p][r], &m->sw_direct_qp[p][r]) != 0) {
+                    goto fail;
+                }
+                blob.sw_direct_qpn[p][r] = m->sw_direct_qp[p][r]->qp_num;
+            }
+            int ch = m->sw_hca[p][0];
+            if (mesh_create_rc_qp(m, ch, ROCE_MESH_SEND_DEPTH,
+                                  &m->sw_ctrl_cq[p], &m->sw_ctrl_qp[p]) != 0) {
+                goto fail;
+            }
+            blob.sw_ctrl_qpn[p] = m->sw_ctrl_qp[p]->qp_num;
+        }
+    }
+
+    memcpy(out_blob, &blob, sizeof(blob));
+    return m;
+
+fail:
+    if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "%s", m->err);
+    roce_mesh_destroy(m);
+    return NULL;
+}
+
+int roce_mesh_connect(roce_mesh_t *m, const void *all_blobs, size_t blobs_bytes) {
+    if (!m || !all_blobs || blobs_bytes < sizeof(roce_mesh_blob_t) * (size_t)m->world) {
+        if (m) snprintf(m->err, sizeof(m->err), "roce_mesh_connect: blob buffer too small");
+        return -1;
+    }
+    const roce_mesh_blob_t *all = (const roce_mesh_blob_t *)all_blobs;
+    for (int p = 0; p < m->world; p++) {
+        if (all[p].abi != ROCE_MESH_ABI_VERSION || all[p].world != (uint32_t)m->world ||
+            all[p].rank != (uint32_t)p || all[p].ring4 != (uint32_t)m->ring4 ||
+            all[p].n_hca < 1 || all[p].n_hca > ROCE_MAX_LOCAL_HCAS ||
+            all[p].aux_bytes != m->aux_bytes || all[p].slab_bytes == 0) {
+            snprintf(m->err, sizeof(m->err), "rank %d published incompatible mesh blob", p);
+            return -1;
+        }
+        m->peer_slab_addr[p] = all[p].slab_addr;
+        m->peer_slab_bytes[p] = all[p].slab_bytes;
+        m->peer_aux_addr[p] = all[p].aux_addr;
+    }
+
+    if (m->ring4 == 1) {
+        for (int dir = 0; dir < 2; dir++) {
+            int nb = m->dir_peer[dir];
+            int peer_dir = dir ^ 1;
+            int lh = m->dir_hca[dir];
+            int rh = (int)all[nb].dir_hca[peer_dir];
+            if (rh < 0 || rh >= (int)all[nb].n_hca) {
+                snprintf(m->err, sizeof(m->err), "neighbor %d invalid HCA %d", nb, rh);
+                return -1;
+            }
+            m->peer_slab_rkey[nb][0] = all[nb].slab_rkey[rh];
+            m->peer_slab_rkey[nb][1] = all[nb].slab_rkey[rh];
+            m->peer_aux_rkey[nb] = all[nb].aux_rkey[rh];
+            for (int r = 0; r < 2; r++) {
+                if (mesh_connect_rc_qp(m, m->dir_direct_qp[dir][r], lh,
+                                       &all[nb], rh, all[nb].dir_direct_qpn[peer_dir][r]) != 0) {
+                    return -1;
+                }
+            }
+            if (mesh_connect_rc_qp(m, m->dir_relay_hop1_qp[dir], lh,
+                                   &all[nb], rh, all[nb].dir_relay_hop1_qpn[peer_dir]) != 0 ||
+                mesh_connect_rc_qp(m, m->dir_relay_hop2_qp[dir], lh,
+                                   &all[nb], rh, all[nb].dir_relay_hop2_qpn[peer_dir]) != 0 ||
+                mesh_connect_rc_qp(m, m->dir_ctrl_qp[dir], lh,
+                                   &all[nb], rh, all[nb].dir_ctrl_qpn[peer_dir]) != 0) {
+                return -1;
+            }
+        }
+    } else {
+        for (int p = 0; p < m->world; p++) {
+            if (p == m->rank) continue;
+            for (int r = 0; r < 2; r++) {
+                int lh = m->sw_hca[p][r];
+                int rh = (int)all[p].sw_hca[m->rank][r];
+                if (rh < 0 || rh >= (int)all[p].n_hca) {
+                    snprintf(m->err, sizeof(m->err), "peer %d invalid switched HCA %d", p, rh);
+                    return -1;
+                }
+                m->peer_slab_rkey[p][r] = all[p].slab_rkey[rh];
+                if (r == 0) m->peer_aux_rkey[p] = all[p].aux_rkey[rh];
+                if (mesh_connect_rc_qp(m, m->sw_direct_qp[p][r], lh,
+                                       &all[p], rh, all[p].sw_direct_qpn[m->rank][r]) != 0) {
+                    return -1;
+                }
+            }
+            int ch = m->sw_hca[p][0];
+            int rch = (int)all[p].sw_hca[m->rank][0];
+            if (mesh_connect_rc_qp(m, m->sw_ctrl_qp[p], ch,
+                                   &all[p], rch, all[p].sw_ctrl_qpn[m->rank]) != 0) {
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mesh_place_relay_thread(roce_mesh_t *m) {
+#ifdef __linux__
+    prctl(PR_SET_NAME, "sparknet-mesh", 0, 0, 0);
+    if (m->proxy_cpu_count > 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (long cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+            if (mask_test(m->proxy_cpu_mask, cpu)) CPU_SET(cpu, &set);
+        }
+        if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) {
+            mesh_set_err(m, "pthread_setaffinity_np(mesh)", errno);
+            return -1;
+        }
+        int obs = sched_getcpu();
+        if (obs >= 0) m->proxy_cpu_observed_plus1 = obs + 1;
+    }
+    apply_proxy_rt_prio();
+#else
+    (void)m;
+#endif
+    return 0;
+}
+
+static void *mesh_relay_main(void *arg) {
+    roce_mesh_t *m = (roce_mesh_t *)arg;
+    if (mesh_place_relay_thread(m) != 0) {
+        atomic_store_explicit(&m->failed, 1, memory_order_release);
+        return NULL;
+    }
+
+    uint64_t rx_seq[2] = {1u, 1u};
+    uint64_t fwd_done_seq[2] = {0u, 0u};
+    uint64_t last_credit_sent[2] = {0u, 0u};
+    uint32_t ctrl_fwd_seq = 0u;
+    uint64_t idle_spin_ns = configured_idle_spin_ns();
+    uint64_t idle_since_ns = 0u;
+    uint32_t idle_iters = 0u;
+
+    while (atomic_load_explicit(&m->running, memory_order_acquire)) {
+        int did_work = 0;
+
+        /* 1. Check incoming hop-1 relay descriptors on FWD_CW (s=0) and FWD_CCW (s=1). */
+        for (int s = 0; s < 2; s++) {
+            uint32_t slot = (uint32_t)((rx_seq[s] - 1u) & (ROCE_MESH_RELAY_SLOTS - 1u));
+            size_t doff = m->relay_desc_off + ((size_t)s * ROCE_MESH_RELAY_SLOTS + slot) * sizeof(roce_mesh_relay_desc_t);
+            roce_mesh_relay_desc_t *d = (roce_mesh_relay_desc_t *)(m->aux_buf + doff);
+            uint64_t sh = atomic_load_explicit((_Atomic uint64_t *)&d->seq_head, memory_order_acquire);
+            if (sh == rx_seq[s] &&
+                atomic_load_explicit((_Atomic uint64_t *)&d->seq_tail, memory_order_acquire) == rx_seq[s]) {
+                int out_dir = s;
+                int out_peer = m->dir_peer[out_dir];
+                int out_h = m->dir_hca[out_dir];
+                roce_mesh_hca_t *hca = &m->hca[out_h];
+                uint64_t rdata_off = d->remote_data_off;
+                uint64_t rflag_off = d->remote_flag_off;
+                uint64_t fval = d->flag_val;
+                uint32_t dbytes = d->data_bytes;
+                uint32_t flags = d->flags;
+                int has_flag = (flags & 1u) != 0u;
+
+                struct ibv_sge sge_data, sge_flag;
+                struct ibv_send_wr wr_data, wr_flag, *head = NULL, *bad = NULL;
+
+                if (dbytes > 0u) {
+                    size_t loff = m->relay_data_off +
+                        ((size_t)s * ROCE_MESH_RELAY_SLOTS + slot) * ROCE_MESH_RELAY_CHUNK;
+                    memset(&wr_data, 0, sizeof(wr_data));
+                    sge_data.addr = (uint64_t)(uintptr_t)(m->aux_buf + loff);
+                    sge_data.length = dbytes;
+                    sge_data.lkey = hca->aux_mr->lkey;
+                    wr_data.wr_id = has_flag ? ROCE_MESH_INTERNAL_WR_ID : rx_seq[s];
+                    wr_data.sg_list = &sge_data;
+                    wr_data.num_sge = 1;
+                    wr_data.opcode = IBV_WR_RDMA_WRITE;
+                    wr_data.send_flags = (dbytes <= hca->max_inline_data ? IBV_SEND_INLINE : 0) |
+                                         (has_flag ? 0 : IBV_SEND_SIGNALED);
+                    wr_data.wr.rdma.remote_addr = m->peer_slab_addr[out_peer] + rdata_off;
+                    wr_data.wr.rdma.rkey = m->peer_slab_rkey[out_peer][0];
+                    wr_data.next = has_flag ? &wr_flag : NULL;
+                    head = &wr_data;
+                }
+                if (has_flag) {
+                    memset(&wr_flag, 0, sizeof(wr_flag));
+                    sge_flag.addr = (uint64_t)(uintptr_t)&fval;
+                    sge_flag.length = sizeof(fval);
+                    sge_flag.lkey = 0;
+                    wr_flag.wr_id = rx_seq[s];
+                    wr_flag.sg_list = &sge_flag;
+                    wr_flag.num_sge = 1;
+                    wr_flag.opcode = IBV_WR_RDMA_WRITE;
+                    wr_flag.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+                    wr_flag.wr.rdma.remote_addr = m->peer_slab_addr[out_peer] + rflag_off;
+                    wr_flag.wr.rdma.rkey = m->peer_slab_rkey[out_peer][0];
+                    wr_flag.next = NULL;
+                    if (!head) head = &wr_flag;
+                }
+                if (head) {
+                    int rc = ibv_post_send(m->dir_relay_hop2_qp[out_dir], head, &bad);
+                    if (rc != 0) {
+                        mesh_set_err(m, "ibv_post_send(relay_hop2)", rc);
+                        atomic_store_explicit(&m->failed, 1, memory_order_release);
+                        return NULL;
+                    }
+                    m->relay_chunks_forwarded++;
+                }
+                rx_seq[s]++;
+                did_work = 1;
+            }
+        }
+
+        /* 2. On Rank 1, forward Rank 0 -> Rank 2 RDMA control packets over CW. */
+        if (m->rank == 1) {
+            uint32_t cslot = ctrl_fwd_seq & (ROCE_MESH_CTRL_SLOTS - 1u);
+            uint8_t *slot_ptr = m->aux_buf + m->ctrl_fwd_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
+            _Atomic uint64_t *tr = (_Atomic uint64_t *)(slot_ptr + ROCE_MESH_CTRL_TRAILER_OFF);
+            uint64_t tval = atomic_load_explicit(tr, memory_order_acquire);
+            if ((uint32_t)tval == (ctrl_fwd_seq + 1u)) {
+                uint32_t plen = (uint32_t)(tval >> 32);
+                if (plen > 0u && plen <= ROCE_MESH_CTRL_MAX_PAYLOAD) {
+                    int out_dir = 0; /* CW: Rank 1 -> Rank 2 */
+                    int out_peer = m->dir_peer[out_dir];
+                    roce_mesh_hca_t *hca = &m->hca[m->dir_hca[out_dir]];
+                    uint64_t rbase = m->peer_aux_addr[out_peer] + m->ctrl_rx_off +
+                                     (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
+                    struct ibv_sge sge_p, sge_t;
+                    struct ibv_send_wr wr_p, wr_t, *bad = NULL;
+                    memset(&wr_p, 0, sizeof(wr_p));
+                    memset(&wr_t, 0, sizeof(wr_t));
+                    sge_p.addr = (uint64_t)(uintptr_t)slot_ptr;
+                    sge_p.length = plen;
+                    sge_p.lkey = hca->aux_mr->lkey;
+                    wr_p.wr_id = ROCE_MESH_CTRL_FWD_WR_ID;
+                    wr_p.sg_list = &sge_p;
+                    wr_p.num_sge = 1;
+                    wr_p.opcode = IBV_WR_RDMA_WRITE;
+                    wr_p.send_flags = (plen <= hca->max_inline_data) ? IBV_SEND_INLINE : 0;
+                    wr_p.wr.rdma.remote_addr = rbase;
+                    wr_p.wr.rdma.rkey = m->peer_aux_rkey[out_peer];
+                    wr_p.next = &wr_t;
+
+                    sge_t.addr = (uint64_t)(uintptr_t)&tval;
+                    sge_t.length = sizeof(tval);
+                    sge_t.lkey = 0;
+                    wr_t.wr_id = ROCE_MESH_CTRL_FWD_WR_ID;
+                    wr_t.sg_list = &sge_t;
+                    wr_t.num_sge = 1;
+                    wr_t.opcode = IBV_WR_RDMA_WRITE;
+                    wr_t.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+                    wr_t.wr.rdma.remote_addr = rbase + ROCE_MESH_CTRL_TRAILER_OFF;
+                    wr_t.wr.rdma.rkey = m->peer_aux_rkey[out_peer];
+                    wr_t.next = NULL;
+
+                    int rc = ibv_post_send(m->dir_relay_hop2_qp[out_dir], &wr_p, &bad);
+                    if (rc != 0) {
+                        mesh_set_err(m, "ibv_post_send(ctrl_fwd)", rc);
+                        atomic_store_explicit(&m->failed, 1, memory_order_release);
+                        return NULL;
+                    }
+                    ctrl_fwd_seq++;
+                    did_work = 1;
+                }
+            }
+        }
+
+        /* 3. Reap hop-2 completions and return flow-control credits to hop-1 origin. */
+        for (int s = 0; s < 2; s++) {
+            struct ibv_wc wcs[16];
+            int n = ibv_poll_cq(m->dir_relay_hop2_cq[s], 16, wcs);
+            if (n < 0) {
+                mesh_set_err(m, "ibv_poll_cq(relay_hop2)", errno);
+                atomic_store_explicit(&m->failed, 1, memory_order_release);
+                return NULL;
+            }
+            for (int i = 0; i < n; i++) {
+                if (wcs[i].status != IBV_WC_SUCCESS) {
+                    snprintf(m->err, sizeof(m->err), "relay_hop2 WC error %d (%s)",
+                             wcs[i].status, ibv_wc_status_str(wcs[i].status));
+                    atomic_store_explicit(&m->failed, 1, memory_order_release);
+                    return NULL;
+                }
+                if (wcs[i].wr_id != ROCE_MESH_CREDIT_WR_ID &&
+                    wcs[i].wr_id != ROCE_MESH_CTRL_FWD_WR_ID &&
+                    wcs[i].wr_id != ROCE_MESH_INTERNAL_WR_ID) {
+                    if (wcs[i].wr_id > fwd_done_seq[s]) {
+                        fwd_done_seq[s] = wcs[i].wr_id;
+                    }
+                }
+                did_work = 1;
+            }
+            uint64_t done = fwd_done_seq[s];
+            uint64_t sent = last_credit_sent[s];
+            if (done > sent && (done - sent >= 4u || done == rx_seq[s] - 1u)) {
+                int in_dir = s ^ 1;
+                int in_peer = m->dir_peer[in_dir];
+                uint64_t cval = done;
+                struct ibv_sge sge_c;
+                struct ibv_send_wr wr_c, *bad = NULL;
+                memset(&wr_c, 0, sizeof(wr_c));
+                sge_c.addr = (uint64_t)(uintptr_t)&cval;
+                sge_c.length = sizeof(cval);
+                sge_c.lkey = 0;
+                wr_c.wr_id = ROCE_MESH_CREDIT_WR_ID;
+                wr_c.sg_list = &sge_c;
+                wr_c.num_sge = 1;
+                wr_c.opcode = IBV_WR_RDMA_WRITE;
+                wr_c.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+                wr_c.wr.rdma.remote_addr =
+                    m->peer_aux_addr[in_peer] + m->relay_credit_off + (size_t)s * 64u;
+                wr_c.wr.rdma.rkey = m->peer_aux_rkey[in_peer];
+                int rc = ibv_post_send(m->dir_relay_hop2_qp[in_dir], &wr_c, &bad);
+                if (rc != 0) {
+                    mesh_set_err(m, "ibv_post_send(relay_credit)", rc);
+                    atomic_store_explicit(&m->failed, 1, memory_order_release);
+                    return NULL;
+                }
+                last_credit_sent[s] = done;
+                did_work = 1;
+            }
+        }
+
+        if (did_work) {
+            idle_iters = 0u;
+            idle_since_ns = 0u;
+        } else {
+            idle_iters++;
+            if ((idle_iters & 63u) == 0u) {
+                uint64_t now = idle_now_ns();
+                if (idle_since_ns == 0u) {
+                    idle_since_ns = now;
+                } else if (now - idle_since_ns >= idle_spin_ns &&
+                           fwd_done_seq[0] == rx_seq[0] - 1u &&
+                           fwd_done_seq[1] == rx_seq[1] - 1u) {
+                    struct timespec nap = {0, 50000L};
+                    nanosleep(&nap, NULL);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+int roce_mesh_start(roce_mesh_t *m) {
+    if (!m) return -1;
+    if (m->ring4 == 0) return 0;
+    if (atomic_load_explicit(&m->running, memory_order_acquire)) return 0;
+    atomic_store_explicit(&m->failed, 0, memory_order_release);
+    atomic_store_explicit(&m->running, 1, memory_order_release);
+    int rc = pthread_create(&m->relay_thread, NULL, mesh_relay_main, m);
+    if (rc != 0) {
+        atomic_store_explicit(&m->running, 0, memory_order_release);
+        mesh_set_err(m, "pthread_create(mesh_relay)", rc);
+        return -1;
+    }
+    return 0;
+}
+
+void roce_mesh_stop(roce_mesh_t *m) {
+    if (!m) return;
+    if (atomic_exchange(&m->running, 0)) {
+        pthread_join(m->relay_thread, NULL);
+    }
+}
+
+static int mesh_drain_hop1_cq(roce_mesh_t *m, int dir) {
+    struct ibv_wc wcs[16];
+    int n = ibv_poll_cq(m->dir_relay_hop1_cq[dir], 16, wcs);
+    if (n < 0) {
+        mesh_set_err(m, "ibv_poll_cq(relay_hop1)", errno);
+        atomic_store_explicit(&m->failed, 1, memory_order_release);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (wcs[i].status != IBV_WC_SUCCESS) {
+            snprintf(m->err, sizeof(m->err), "relay_hop1 WC error %d (%s)",
+                     wcs[i].status, ibv_wc_status_str(wcs[i].status));
+            atomic_store_explicit(&m->failed, 1, memory_order_release);
+            return -1;
+        }
+        if (wcs[i].wr_id != ROCE_MESH_INTERNAL_WR_ID) {
+            uint32_t next_tail = (m->relay_done_tail[dir] + 1u) & (ROCE_MESH_DONE_RING_CAP - 1u);
+            if (next_tail == m->relay_done_head[dir]) {
+                snprintf(m->err, sizeof(m->err), "relay_done_ring overflow");
+                atomic_store_explicit(&m->failed, 1, memory_order_release);
+                return -1;
+            }
+            m->relay_done_ring[dir][m->relay_done_tail[dir]] = wcs[i].wr_id;
+            m->relay_done_tail[dir] = next_tail;
+        }
+    }
+    return n;
+}
+
+int roce_mesh_post_direct_write(
+    roce_mesh_t *m, int peer_rank, uint32_t rail,
+    size_t local_data_off, size_t remote_data_off, size_t data_bytes,
+    size_t remote_flag_off, uint64_t flag_val, uint64_t wr_id
+) {
+    if (!m || peer_rank < 0 || peer_rank >= m->world || peer_rank == m->rank ||
+        atomic_load_explicit(&m->failed, memory_order_acquire)) {
+        return -1;
+    }
+    if (local_data_off + data_bytes > m->slab_bytes ||
+        remote_data_off + data_bytes > m->peer_slab_bytes[peer_rank] ||
+        remote_flag_off + sizeof(uint64_t) > m->peer_slab_bytes[peer_rank]) {
+        snprintf(m->err, sizeof(m->err), "roce_mesh_post_direct_write out of slab bounds");
+        return -1;
+    }
+    uint32_t r = rail & 1u;
+
+    /* 2-hop pipelined relay path for ring4 opposite rank (rank ^ 2). */
+    if (m->ring4 == 1 && peer_rank == (m->rank ^ 2)) {
+        int dir = (int)r; /* rail 0 -> CW (FWD_CW), rail 1 -> CCW (FWD_CCW) */
+        int nb = m->dir_peer[dir];
+        roce_mesh_hca_t *hca = &m->hca[m->dir_hca[dir]];
+        _Atomic uint64_t *credit_ptr =
+            (_Atomic uint64_t *)(m->aux_buf + m->relay_credit_off + (size_t)dir * 64u);
+        size_t n_chunks = (data_bytes == 0u)
+            ? 1u
+            : ((data_bytes + ROCE_MESH_RELAY_CHUNK - 1u) / ROCE_MESH_RELAY_CHUNK);
+
+        for (size_t ci = 0; ci < n_chunks; ci++) {
+            uint64_t start_ns = 0u;
+            uint32_t spins = 0u;
+            while (m->relay_tx_seq[dir] - atomic_load_explicit(credit_ptr, memory_order_acquire) >=
+                   ROCE_MESH_RELAY_SLOTS) {
+                if (mesh_drain_hop1_cq(m, dir) < 0) return -1;
+                if (atomic_load_explicit(&m->failed, memory_order_acquire)) return -1;
+                if ((++spins & 4095u) == 0u) {
+                    uint64_t now = idle_now_ns();
+                    if (start_ns == 0u) start_ns = now;
+                    else if (now - start_ns > 5000000000ull) {
+                        snprintf(m->err, sizeof(m->err),
+                                 "relay credit timeout dir=%d tx=%llu credit=%llu",
+                                 dir, (unsigned long long)m->relay_tx_seq[dir],
+                                 (unsigned long long)atomic_load_explicit(credit_ptr, memory_order_relaxed));
+                        atomic_store_explicit(&m->failed, 1, memory_order_release);
+                        return -1;
+                    }
+                }
+            }
+            uint64_t rseq = ++m->relay_tx_seq[dir];
+            uint32_t rslot = (uint32_t)((rseq - 1u) & (ROCE_MESH_RELAY_SLOTS - 1u));
+            size_t off = ci * ROCE_MESH_RELAY_CHUNK;
+            size_t cbytes = (data_bytes > off) ? (data_bytes - off) : 0u;
+            if (cbytes > ROCE_MESH_RELAY_CHUNK) cbytes = ROCE_MESH_RELAY_CHUNK;
+            int is_last = (ci + 1u == n_chunks);
+
+            roce_mesh_relay_desc_t desc;
+            memset(&desc, 0, sizeof(desc));
+            desc.seq_head = rseq;
+            desc.remote_data_off = remote_data_off + off;
+            desc.remote_flag_off = remote_flag_off;
+            desc.flag_val = flag_val;
+            desc.data_bytes = (uint32_t)cbytes;
+            desc.flags = is_last ? 1u : 0u;
+            desc.seq_tail = rseq;
+
+            struct ibv_sge sge_data, sge_desc;
+            struct ibv_send_wr wr_data, wr_desc, *head = &wr_desc, *bad = NULL;
+
+            if (cbytes > 0u) {
+                memset(&wr_data, 0, sizeof(wr_data));
+                sge_data.addr = (uint64_t)(uintptr_t)((uint8_t *)m->slab_ptr + local_data_off + off);
+                sge_data.length = (uint32_t)cbytes;
+                sge_data.lkey = hca->slab_mr->lkey;
+                wr_data.wr_id = ROCE_MESH_INTERNAL_WR_ID;
+                wr_data.sg_list = &sge_data;
+                wr_data.num_sge = 1;
+                wr_data.opcode = IBV_WR_RDMA_WRITE;
+                wr_data.send_flags = (cbytes <= hca->max_inline_data) ? IBV_SEND_INLINE : 0;
+                wr_data.wr.rdma.remote_addr =
+                    m->peer_aux_addr[nb] + m->relay_data_off +
+                    ((size_t)dir * ROCE_MESH_RELAY_SLOTS + rslot) * ROCE_MESH_RELAY_CHUNK;
+                wr_data.wr.rdma.rkey = m->peer_aux_rkey[nb];
+                wr_data.next = &wr_desc;
+                head = &wr_data;
+            }
+            memset(&wr_desc, 0, sizeof(wr_desc));
+            sge_desc.addr = (uint64_t)(uintptr_t)&desc;
+            sge_desc.length = ROCE_MESH_DESC_WIRE_BYTES;
+            sge_desc.lkey = 0;
+            wr_desc.wr_id = is_last ? wr_id : ROCE_MESH_INTERNAL_WR_ID;
+            wr_desc.sg_list = &sge_desc;
+            wr_desc.num_sge = 1;
+            wr_desc.opcode = IBV_WR_RDMA_WRITE;
+            wr_desc.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+            wr_desc.wr.rdma.remote_addr =
+                m->peer_aux_addr[nb] + m->relay_desc_off +
+                ((size_t)dir * ROCE_MESH_RELAY_SLOTS + rslot) * sizeof(roce_mesh_relay_desc_t);
+            wr_desc.wr.rdma.rkey = m->peer_aux_rkey[nb];
+            wr_desc.next = NULL;
+
+            int rc = ibv_post_send(m->dir_relay_hop1_qp[dir], head, &bad);
+            if (rc != 0) {
+                mesh_set_err(m, "ibv_post_send(relay_hop1)", rc);
+                atomic_store_explicit(&m->failed, 1, memory_order_release);
+                return -1;
+            }
+        }
+        m->direct_writes_posted++;
+        return 0;
+    }
+
+    /* 1-hop direct RDMA write + inline 8-byte flag. */
+    struct ibv_qp *qp = NULL;
+    roce_mesh_hca_t *hca = NULL;
+    uint32_t remote_rkey = 0u;
+    if (m->ring4 == 1) {
+        int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
+        qp = m->dir_direct_qp[dir][r];
+        hca = &m->hca[m->dir_hca[dir]];
+        remote_rkey = m->peer_slab_rkey[peer_rank][0];
+    } else {
+        qp = m->sw_direct_qp[peer_rank][r];
+        hca = &m->hca[m->sw_hca[peer_rank][r]];
+        remote_rkey = m->peer_slab_rkey[peer_rank][r];
+    }
+
+    struct ibv_sge sge_data, sge_flag;
+    struct ibv_send_wr wr_data, wr_flag, *head = &wr_flag, *bad = NULL;
+    if (data_bytes > 0u) {
+        memset(&wr_data, 0, sizeof(wr_data));
+        sge_data.addr = (uint64_t)(uintptr_t)((uint8_t *)m->slab_ptr + local_data_off);
+        sge_data.length = (uint32_t)data_bytes;
+        sge_data.lkey = hca->slab_mr->lkey;
+        wr_data.wr_id = wr_id;
+        wr_data.sg_list = &sge_data;
+        wr_data.num_sge = 1;
+        wr_data.opcode = IBV_WR_RDMA_WRITE;
+        wr_data.send_flags = (data_bytes <= hca->max_inline_data) ? IBV_SEND_INLINE : 0;
+        wr_data.wr.rdma.remote_addr = m->peer_slab_addr[peer_rank] + remote_data_off;
+        wr_data.wr.rdma.rkey = remote_rkey;
+        wr_data.next = &wr_flag;
+        head = &wr_data;
+    }
+    memset(&wr_flag, 0, sizeof(wr_flag));
+    sge_flag.addr = (uint64_t)(uintptr_t)&flag_val;
+    sge_flag.length = sizeof(flag_val);
+    sge_flag.lkey = 0;
+    wr_flag.wr_id = wr_id;
+    wr_flag.sg_list = &sge_flag;
+    wr_flag.num_sge = 1;
+    wr_flag.opcode = IBV_WR_RDMA_WRITE;
+    wr_flag.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+    wr_flag.wr.rdma.remote_addr = m->peer_slab_addr[peer_rank] + remote_flag_off;
+    wr_flag.wr.rdma.rkey = remote_rkey;
+    wr_flag.next = NULL;
+
+    int rc = ibv_post_send(qp, head, &bad);
+    if (rc != 0) {
+        mesh_set_err(m, "ibv_post_send(direct)", rc);
+        atomic_store_explicit(&m->failed, 1, memory_order_release);
+        return -1;
+    }
+    m->direct_writes_posted++;
+    return 0;
+}
+
+int roce_mesh_poll_direct_send_cq(
+    roce_mesh_t *m, int peer_rank, uint32_t rail,
+    uint64_t *wr_ids_out, int max_cqes
+) {
+    if (!m || peer_rank < 0 || peer_rank >= m->world || peer_rank == m->rank ||
+        !wr_ids_out || max_cqes <= 0 ||
+        atomic_load_explicit(&m->failed, memory_order_acquire)) {
+        return -1;
+    }
+    uint32_t r = rail & 1u;
+    if (m->ring4 == 1 && peer_rank == (m->rank ^ 2)) {
+        int dir = (int)r;
+        if (mesh_drain_hop1_cq(m, dir) < 0) return -1;
+        int out = 0;
+        while (out < max_cqes && m->relay_done_head[dir] != m->relay_done_tail[dir]) {
+            wr_ids_out[out++] = m->relay_done_ring[dir][m->relay_done_head[dir]];
+            m->relay_done_head[dir] = (m->relay_done_head[dir] + 1u) & (ROCE_MESH_DONE_RING_CAP - 1u);
+        }
+        return out;
+    }
+    struct ibv_cq *cq = NULL;
+    if (m->ring4 == 1) {
+        int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
+        cq = m->dir_direct_cq[dir][r];
+    } else {
+        cq = m->sw_direct_cq[peer_rank][r];
+    }
+    struct ibv_wc wcs[32];
+    int cap = max_cqes < 32 ? max_cqes : 32;
+    int n = ibv_poll_cq(cq, cap, wcs);
+    if (n < 0) {
+        mesh_set_err(m, "ibv_poll_cq(direct)", errno);
+        atomic_store_explicit(&m->failed, 1, memory_order_release);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (wcs[i].status != IBV_WC_SUCCESS) {
+            snprintf(m->err, sizeof(m->err), "direct WC error %d (%s)",
+                     wcs[i].status, ibv_wc_status_str(wcs[i].status));
+            atomic_store_explicit(&m->failed, 1, memory_order_release);
+            return -1;
+        }
+        wr_ids_out[i] = wcs[i].wr_id;
+    }
+    return n;
+}
+
+int roce_mesh_post_ctrl_send(
+    roce_mesh_t *m, int peer_rank, const void *data, size_t nbytes, uint32_t seq
+) {
+    if (!m || m->rank != 0 || peer_rank <= 0 || peer_rank >= m->world ||
+        !data || nbytes == 0u || nbytes > ROCE_MESH_CTRL_MAX_PAYLOAD ||
+        atomic_load_explicit(&m->failed, memory_order_acquire)) {
+        return -1;
+    }
+    uint32_t cslot = seq & (ROCE_MESH_CTRL_SLOTS - 1u);
+    uint64_t tval = ((uint64_t)nbytes << 32) | (uint64_t)(seq + 1u);
+    uint64_t wr_id = ((uint64_t)(uint32_t)peer_rank << 32) | (uint64_t)seq;
+
+    struct ibv_qp *qp = NULL;
+    roce_mesh_hca_t *hca = NULL;
+    uint64_t rbase = 0u;
+    uint32_t rrkey = 0u;
+    if (m->ring4 == 1) {
+        if (peer_rank == 2) {
+            int nb = m->dir_peer[0]; /* Rank 1 */
+            qp = m->dir_ctrl_qp[0];
+            hca = &m->hca[m->dir_hca[0]];
+            rbase = m->peer_aux_addr[nb] + m->ctrl_fwd_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
+            rrkey = m->peer_aux_rkey[nb];
+        } else {
+            int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
+            qp = m->dir_ctrl_qp[dir];
+            hca = &m->hca[m->dir_hca[dir]];
+            rbase = m->peer_aux_addr[peer_rank] + m->ctrl_rx_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
+            rrkey = m->peer_aux_rkey[peer_rank];
+        }
+    } else {
+        qp = m->sw_ctrl_qp[peer_rank];
+        hca = &m->hca[m->sw_hca[peer_rank][0]];
+        rbase = m->peer_aux_addr[peer_rank] + m->ctrl_rx_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
+        rrkey = m->peer_aux_rkey[peer_rank];
+    }
+
+    int use_inline = (nbytes <= hca->max_inline_data);
+    uint8_t *tx_stage = m->aux_buf + m->ctrl_tx_off + (size_t)(peer_rank - 1) * ROCE_MESH_CTRL_SLOT_BYTES;
+    if (!use_inline) {
+        memcpy(tx_stage, data, nbytes);
+    }
+
+    struct ibv_sge sge_p, sge_t;
+    struct ibv_send_wr wr_p, wr_t, *bad = NULL;
+    memset(&wr_p, 0, sizeof(wr_p));
+    memset(&wr_t, 0, sizeof(wr_t));
+    sge_p.addr = use_inline ? (uint64_t)(uintptr_t)data : (uint64_t)(uintptr_t)tx_stage;
+    sge_p.length = (uint32_t)nbytes;
+    sge_p.lkey = use_inline ? 0u : hca->aux_mr->lkey;
+    wr_p.wr_id = wr_id;
+    wr_p.sg_list = &sge_p;
+    wr_p.num_sge = 1;
+    wr_p.opcode = IBV_WR_RDMA_WRITE;
+    wr_p.send_flags = use_inline ? IBV_SEND_INLINE : 0;
+    wr_p.wr.rdma.remote_addr = rbase;
+    wr_p.wr.rdma.rkey = rrkey;
+    wr_p.next = &wr_t;
+
+    sge_t.addr = (uint64_t)(uintptr_t)&tval;
+    sge_t.length = sizeof(tval);
+    sge_t.lkey = 0;
+    wr_t.wr_id = wr_id;
+    wr_t.sg_list = &sge_t;
+    wr_t.num_sge = 1;
+    wr_t.opcode = IBV_WR_RDMA_WRITE;
+    wr_t.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+    wr_t.wr.rdma.remote_addr = rbase + ROCE_MESH_CTRL_TRAILER_OFF;
+    wr_t.wr.rdma.rkey = rrkey;
+    wr_t.next = NULL;
+
+    int rc = ibv_post_send(qp, &wr_p, &bad);
+    if (rc != 0) {
+        mesh_set_err(m, "ibv_post_send(ctrl)", rc);
+        atomic_store_explicit(&m->failed, 1, memory_order_release);
+        return -1;
+    }
+    m->ctrl_sends_posted++;
+    return 0;
+}
+
+int roce_mesh_wait_ctrl_send(roce_mesh_t *m, int peer_rank, uint32_t seq, int timeout_ms) {
+    if (!m || m->rank != 0 || peer_rank <= 0 || peer_rank >= m->world ||
+        atomic_load_explicit(&m->failed, memory_order_acquire)) {
+        return -1;
+    }
+    struct ibv_cq *cq = NULL;
+    if (m->ring4 == 1) {
+        int dir = (peer_rank == 2 || peer_rank == m->dir_peer[0]) ? 0 : 1;
+        cq = m->dir_ctrl_cq[dir];
+    } else {
+        cq = m->sw_ctrl_cq[peer_rank];
+    }
+    uint64_t start_ns = 0u;
+    uint64_t limit_ns = (uint64_t)(timeout_ms > 0 ? timeout_ms : 5000) * 1000000ull;
+    uint32_t spins = 0u;
+    for (;;) {
+        if (m->ctrl_done_valid[peer_rank] &&
+            (int32_t)(m->ctrl_done_seq[peer_rank] - seq) >= 0) {
+            return 0;
+        }
+        struct ibv_wc wcs[8];
+        int n = ibv_poll_cq(cq, 8, wcs);
+        if (n < 0) {
+            mesh_set_err(m, "ibv_poll_cq(ctrl)", errno);
+            atomic_store_explicit(&m->failed, 1, memory_order_release);
+            return -1;
+        }
+        for (int i = 0; i < n; i++) {
+            if (wcs[i].status != IBV_WC_SUCCESS) {
+                snprintf(m->err, sizeof(m->err), "ctrl WC error %d (%s)",
+                         wcs[i].status, ibv_wc_status_str(wcs[i].status));
+                atomic_store_explicit(&m->failed, 1, memory_order_release);
+                return -1;
+            }
+            int pr = (int)(wcs[i].wr_id >> 32);
+            uint32_t ps = (uint32_t)wcs[i].wr_id;
+            if (pr > 0 && pr < m->world) {
+                m->ctrl_done_seq[pr] = ps;
+                m->ctrl_done_valid[pr] = 1;
+            }
+        }
+        if (m->ctrl_done_valid[peer_rank] &&
+            (int32_t)(m->ctrl_done_seq[peer_rank] - seq) >= 0) {
+            return 0;
+        }
+        if ((++spins & 4095u) == 0u) {
+            uint64_t now = idle_now_ns();
+            if (start_ns == 0u) start_ns = now;
+            else if (now - start_ns > limit_ns) {
+                snprintf(m->err, sizeof(m->err), "ctrl send timeout peer=%d seq=%u", peer_rank, seq);
+                atomic_store_explicit(&m->failed, 1, memory_order_release);
+                return -1;
+            }
+        }
+    }
+}
+
+int roce_mesh_try_poll_ctrl_recv(
+    roce_mesh_t *m, uint32_t expected_seq, const uint8_t **data_out, size_t *len_out
+) {
+    if (!m || m->rank == 0 || !data_out || !len_out ||
+        atomic_load_explicit(&m->failed, memory_order_acquire)) {
+        return -1;
+    }
+    uint32_t cslot = expected_seq & (ROCE_MESH_CTRL_SLOTS - 1u);
+    uint8_t *slot_ptr = m->aux_buf + m->ctrl_rx_off + (size_t)cslot * ROCE_MESH_CTRL_SLOT_BYTES;
+    _Atomic uint64_t *tr = (_Atomic uint64_t *)(slot_ptr + ROCE_MESH_CTRL_TRAILER_OFF);
+    uint64_t tval = atomic_load_explicit(tr, memory_order_acquire);
+    if ((uint32_t)tval != (expected_seq + 1u)) {
+        return 0;
+    }
+    uint32_t plen = (uint32_t)(tval >> 32);
+    if (plen == 0u || plen > ROCE_MESH_CTRL_MAX_PAYLOAD) {
+        snprintf(m->err, sizeof(m->err), "ctrl recv invalid len=%u seq=%u", plen, expected_seq);
+        atomic_store_explicit(&m->failed, 1, memory_order_release);
+        return -1;
+    }
+    *data_out = slot_ptr;
+    *len_out = (size_t)plen;
+    return 1;
+}
+
+int roce_mesh_is_ring4(const roce_mesh_t *m) { return m ? m->ring4 : 0; }
+int roce_mesh_failed(const roce_mesh_t *m) {
+    return !m || atomic_load_explicit(&m->failed, memory_order_acquire);
+}
+const char *roce_mesh_error(const roce_mesh_t *m) { return m ? m->err : "null mesh"; }
+uint64_t roce_mesh_stat(const roce_mesh_t *m, int which) {
+    if (!m) return 0;
+    switch (which) {
+    case 0: return m->direct_writes_posted;
+    case 1: return m->relay_chunks_forwarded;
+    case 2: return m->ctrl_sends_posted;
+    case 3: return (uint64_t)m->proxy_cpu_observed_plus1;
+    default: return 0;
+    }
+}
+
+void roce_mesh_destroy(roce_mesh_t *m) {
+    if (!m) return;
+    roce_mesh_stop(m);
+    release_claimed_fast_cpu(m->claimed_fast_cpu_plus1);
+    m->claimed_fast_cpu_plus1 = 0;
+    for (int dir = 0; dir < 2; dir++) {
+        for (int r = 0; r < 2; r++) {
+            if (m->dir_direct_qp[dir][r]) ibv_destroy_qp(m->dir_direct_qp[dir][r]);
+            if (m->dir_direct_cq[dir][r]) ibv_destroy_cq(m->dir_direct_cq[dir][r]);
+        }
+        if (m->dir_relay_hop1_qp[dir]) ibv_destroy_qp(m->dir_relay_hop1_qp[dir]);
+        if (m->dir_relay_hop1_cq[dir]) ibv_destroy_cq(m->dir_relay_hop1_cq[dir]);
+        if (m->dir_relay_hop2_qp[dir]) ibv_destroy_qp(m->dir_relay_hop2_qp[dir]);
+        if (m->dir_relay_hop2_cq[dir]) ibv_destroy_cq(m->dir_relay_hop2_cq[dir]);
+        if (m->dir_ctrl_qp[dir]) ibv_destroy_qp(m->dir_ctrl_qp[dir]);
+        if (m->dir_ctrl_cq[dir]) ibv_destroy_cq(m->dir_ctrl_cq[dir]);
+    }
+    for (int p = 0; p < ROCE_MESH_WORLD; p++) {
+        for (int r = 0; r < 2; r++) {
+            if (m->sw_direct_qp[p][r]) ibv_destroy_qp(m->sw_direct_qp[p][r]);
+            if (m->sw_direct_cq[p][r]) ibv_destroy_cq(m->sw_direct_cq[p][r]);
+        }
+        if (m->sw_ctrl_qp[p]) ibv_destroy_qp(m->sw_ctrl_qp[p]);
+        if (m->sw_ctrl_cq[p]) ibv_destroy_cq(m->sw_ctrl_cq[p]);
+    }
+    for (int h = 0; h < ROCE_MAX_LOCAL_HCAS; h++) {
+        if (m->hca[h].slab_mr) ibv_dereg_mr(m->hca[h].slab_mr);
+        if (m->hca[h].aux_mr) ibv_dereg_mr(m->hca[h].aux_mr);
+        if (m->hca[h].pd) ibv_dealloc_pd(m->hca[h].pd);
+        if (m->hca[h].ctx) ibv_close_device(m->hca[h].ctx);
+    }
+    free(m->aux_buf);
+    free(m);
+}
