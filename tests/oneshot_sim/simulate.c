@@ -518,6 +518,18 @@ static void placement(void) {
         assert(mask_test(fast_mask, highest_big));
         assert(resolve_proxy_cpus("dedicated", fast_mask, err, sizeof err) == 1);
         assert(mask_test(fast_mask, highest_big));
+        if (big >= 2) {
+            uint64_t m1[ROCE_CPU_WORDS], m2[ROCE_CPU_WORDS];
+            int c1 = 0, c2 = 0;
+            assert(resolve_proxy_cpus_claimed("fast", m1, &c1, err, sizeof err) == 1 && c1 == highest_big + 1);
+            assert(resolve_proxy_cpus_claimed("fast", m2, &c2, err, sizeof err) == 1 && c2 > 0 && c2 != c1);
+            assert(mask_test(m1, c1 - 1) && mask_test(m2, c2 - 1));
+            release_claimed_fast_cpu(c1);
+            release_claimed_fast_cpu(c2);
+            int c3 = 0;
+            assert(resolve_proxy_cpus_claimed("fast", m1, &c3, err, sizeof err) == 1 && c3 == highest_big + 1);
+            release_claimed_fast_cpu(c3);
+        }
     }
     if (sysconf(_SC_NPROCESSORS_CONF) >= 2) {
         assert(resolve_proxy_cpus("0-1", mask, err, sizeof err) == 2 && mask_test(mask, 0) && mask_test(mask, 1));

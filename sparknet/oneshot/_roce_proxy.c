@@ -163,6 +163,7 @@ typedef struct roce_ctx_s {
     uint64_t proxy_cpu_mask[ROCE_CPU_WORDS];
     int proxy_cpu_count;
     int proxy_cpu_observed_plus1;
+    int claimed_fast_cpu_plus1;
     // Optional per-op trace (SPARKNET_ROCE_TRACE): CLOCK_MONOTONIC_RAW times of
     // the doorbell seen, the direct posts done, the ring relay done and the
     // completions drained, written by sequence into the runtime's shared trace
@@ -275,8 +276,48 @@ static void get_allowed_cpu_mask(uint64_t *allowed, long ncpu) {
 // sched_getaffinity (CPU 19 on GB10) so the polling thread owns a dedicated
 // Cortex-X925 core without migrating across worker cores. Fills the mask and
 // returns the number of CPUs selected (0 = unpinned), or -1 with err set.
-static int resolve_proxy_cpus(const char *value, uint64_t *mask, char *err, size_t err_len) {
+static atomic_uint_least64_t g_claimed_fast_cpus[ROCE_CPU_WORDS];
+
+static long claim_distinct_fast_cpu(const uint64_t *candidates, long ncpu,
+                                    long fallback_cpu, int *claimed_plus1) {
+    if (claimed_plus1 != NULL) {
+        *claimed_plus1 = 0;
+    }
+    for (long cpu = ncpu - 1; cpu >= 0; cpu--) {
+        if (!mask_test(candidates, cpu)) {
+            continue;
+        }
+        uint64_t bit = 1ull << (cpu & 63);
+        uint64_t prev = atomic_fetch_or_explicit(
+            &g_claimed_fast_cpus[cpu >> 6], bit, memory_order_acq_rel);
+        if ((prev & bit) == 0ull) {
+            if (claimed_plus1 != NULL) {
+                *claimed_plus1 = (int)cpu + 1;
+            }
+            return cpu;
+        }
+    }
+    return fallback_cpu;
+}
+
+static void release_claimed_fast_cpu(int claimed_plus1) {
+    if (claimed_plus1 <= 0) {
+        return;
+    }
+    long cpu = (long)(claimed_plus1 - 1);
+    if (cpu >= 0 && cpu < ROCE_CPU_WORDS * 64) {
+        uint64_t bit = 1ull << (cpu & 63);
+        atomic_fetch_and_explicit(
+            &g_claimed_fast_cpus[cpu >> 6], ~bit, memory_order_release);
+    }
+}
+
+static int resolve_proxy_cpus_claimed(const char *value, uint64_t *mask,
+                                      int *claimed_plus1, char *err, size_t err_len) {
     memset(mask, 0, ROCE_CPU_WORDS * sizeof(uint64_t));
+    if (claimed_plus1 != NULL) {
+        *claimed_plus1 = 0;
+    }
     if (value == NULL || value[0] == '\0' || strcmp(value, "none") == 0) {
         return 0;
     }
@@ -338,8 +379,11 @@ static int resolve_proxy_cpus(const char *value, uint64_t *mask, char *err, size
             }
         }
         if (want_single_fast && last_fast >= 0) {
+            long picked = (claimed_plus1 != NULL)
+                ? claim_distinct_fast_cpu(mask, ncpu, last_fast, claimed_plus1)
+                : last_fast;
             memset(mask, 0, ROCE_CPU_WORDS * sizeof(uint64_t));
-            mask_set(mask, last_fast);
+            mask_set(mask, picked);
             return 1;
         }
         return count;
@@ -390,6 +434,10 @@ static int resolve_proxy_cpus(const char *value, uint64_t *mask, char *err, size
         }
     }
     return count;
+}
+
+static inline int resolve_proxy_cpus(const char *value, uint64_t *mask, char *err, size_t err_len) {
+    return resolve_proxy_cpus_claimed(value, mask, NULL, err, err_len);
 }
 
 static uint8_t configured_qp_timeout(void) {
@@ -741,13 +789,17 @@ roce_ctx_t *roce_create(int world, int rank, const char *const *hca_names, int n
         snprintf(err, err_len, "rotating posts require four mesh paths");
         free(c); return NULL;
     }
-    c->proxy_cpu_count = resolve_proxy_cpus(getenv("SPARKNET_ROCE_PROXY_CPU"), c->proxy_cpu_mask, err, err_len);
+    c->proxy_cpu_count = resolve_proxy_cpus_claimed(
+        getenv("SPARKNET_ROCE_PROXY_CPU"), c->proxy_cpu_mask,
+        &c->claimed_fast_cpu_plus1, err, err_len);
     if (c->proxy_cpu_count < 0) {
+        release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
         free(c); return NULL;
     }
 #ifndef __linux__
     if (c->proxy_cpu_count > 0) {
         snprintf(err, err_len, "SPARKNET_ROCE_PROXY_CPU: thread pinning is only supported on Linux");
+        release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
         free(c); return NULL;
     }
 #endif
@@ -1748,6 +1800,8 @@ void roce_destroy(roce_ctx_t *c) {
         return;
     }
     roce_stop(c);
+    release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
+    c->claimed_fast_cpu_plus1 = 0;
     if (c->trace != NULL) {
         munmap(c->trace, c->trace_bytes);
     }
@@ -1850,6 +1904,7 @@ typedef struct roce_p2p_ctx_s {
     uint64_t proxy_cpu_mask[ROCE_CPU_WORDS];
     int proxy_cpu_count;
     int proxy_cpu_observed_plus1;
+    int claimed_fast_cpu_plus1;
     char err[512];
 } roce_p2p_ctx_t;
 
@@ -2061,15 +2116,19 @@ roce_p2p_ctx_t *roce_p2p_create(int world, int rank, const char *const *hca_name
         snprintf(err, err_len, "out of memory");
         return NULL;
     }
-    c->proxy_cpu_count = resolve_proxy_cpus(getenv("SPARKNET_ROCE_PP_PROXY_CPU"),
-                                            c->proxy_cpu_mask, err, err_len);
+    c->proxy_cpu_count = resolve_proxy_cpus_claimed(getenv("SPARKNET_ROCE_PP_PROXY_CPU"),
+                                                    c->proxy_cpu_mask,
+                                                    &c->claimed_fast_cpu_plus1,
+                                                    err, err_len);
     if (c->proxy_cpu_count < 0) {
+        release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
         free(c);
         return NULL;
     }
 #ifndef __linux__
     if (c->proxy_cpu_count > 0) {
         snprintf(err, err_len, "SPARKNET_ROCE_PP_PROXY_CPU: thread pinning is only supported on Linux");
+        release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
         free(c);
         return NULL;
     }
@@ -2669,6 +2728,8 @@ void roce_p2p_destroy(roce_p2p_ctx_t *c) {
         return;
     }
     roce_p2p_stop(c);
+    release_claimed_fast_cpu(c->claimed_fast_cpu_plus1);
+    c->claimed_fast_cpu_plus1 = 0;
     for (int h = 0; h < ROCE_MAX_LOCAL_HCAS; h++) {
         roce_hca_t *hca = &c->hca[h];
         for (int p = 0; p < ROCE_MAX_PEERS; p++) {
