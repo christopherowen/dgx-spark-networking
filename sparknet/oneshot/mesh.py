@@ -321,6 +321,9 @@ class DirectMesh:
             msg = self._lib.roce_mesh_error(mesh).decode()
             self.close()
             raise RuntimeError(f"roce_mesh_worker_start failed: {msg}")
+        # Ensure every rank has zeroed its worker control region before any rank
+        # can post seq=1 RDMA flags into a peer's control region.
+        dist.barrier(group=group)
 
         # Precompute per-slot device pointers for cuStreamWriteValue64 / WaitValue64.
         self._db_dev = [
