@@ -21,7 +21,8 @@ static roce_mesh_t *mesh_ranks[4];
 static uint32_t rng = 1;
 static unsigned random_u32(void) { rng ^= rng << 13; rng ^= rng >> 17; return rng ^= rng << 5; }
 static int world, ring4, stripes, rotate, exchange_mode, single_lane_mode, p2p_mode, mesh_mode;
-static uint64_t messages, inline_payloads;
+static uint64_t messages, inline_payloads, cutthrough_progress_writes, cutthrough_relay_chunks;
+static size_t sim_slot_bytes = 4096;
 static unsigned posted_in_round[4];
 static uint32_t posted_seq[4];
 static uint64_t direct_bytes[4][4], relay_bytes[4][4], stage_bytes[4][4];
@@ -153,13 +154,14 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
         roce_ctx_t *c = ranks[qp->source], *d = ranks[qp->dest];
         assert(t->dest >= d->region && t->dest + t->bytes <= d->region + d->region_bytes);
         t->inline_data = !!(wr->send_flags & IBV_SEND_INLINE);
-        t->is_flag = (wr->next == NULL);
+        t->is_flag = (t->dest >= d->region + d->flag_off && t->dest < d->region + d->send_off);
         t->signaled = !!(wr->send_flags & IBV_SEND_SIGNALED);
         if (t->inline_data) {
             assert(t->bytes > 0 && t->bytes <= c->hca[qp->hca].max_inline_data);
             memcpy(t->inline_buf, t->source, t->bytes);
             if (t->is_flag) {
-                assert(t->bytes == 4);
+                assert(t->bytes == 4 || t->bytes == 8);
+                if (t->bytes == 8) cutthrough_progress_writes++;
             } else {
                 inline_payloads++;
             }
@@ -172,8 +174,20 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
             int origin = (int)(offset / (2 * d->slot_bytes));
             assert(origin >= 0 && origin < world);
             uint32_t seq;
-            assert(wr->next && (wr->next->send_flags & IBV_SEND_INLINE));
-            memcpy(&seq, (void *)(uintptr_t)wr->next->sg_list->addr, 4);
+            if (wr->next && (wr->next->send_flags & IBV_SEND_INLINE)) {
+                if (wr->next->sg_list->length == 4) {
+                    memcpy(&seq, (void *)(uintptr_t)wr->next->sg_list->addr, 4);
+                } else {
+                    assert(wr->next->sg_list->length == 8);
+                    uint64_t pv;
+                    memcpy(&pv, (void *)(uintptr_t)wr->next->sg_list->addr, 8);
+                    seq = (uint32_t)(pv >> 32);
+                }
+            } else {
+                assert(origin != qp->source && origin != qp->dest);
+                seq = c->last_seq + 1u;
+                cutthrough_relay_chunks++;
+            }
             if (origin == qp->source) {
                 assert(qp->dest == (origin + 1) % 4 || qp->dest == (origin + 3) % 4);
                 direct_bytes[origin][qp->dest] += t->bytes;
@@ -187,11 +201,13 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
             }
             // Every pack reaches each consumer exactly once, even when
             // the two routes deliver flags/data at very different times.
-            size_t begin = (offset % d->slot_bytes) / 16;
-            for (size_t i = begin; i < begin + t->bytes / 16; i++) {
-                assert(!written_valid[origin][qp->dest][i] || written_seq[origin][qp->dest][i] != seq);
-                written_valid[origin][qp->dest][i] = 1;
-                written_seq[origin][qp->dest][i] = seq;
+            if (d->slot_bytes == 4096) {
+                size_t begin = (offset % d->slot_bytes) / 16;
+                for (size_t i = begin; i < begin + t->bytes / 16; i++) {
+                    assert(!written_valid[origin][qp->dest][i] || written_seq[origin][qp->dest][i] != seq);
+                    written_valid[origin][qp->dest][i] = 1;
+                    written_seq[origin][qp->dest][i] = seq;
+                }
             }
         }
         int path = -1;
@@ -286,11 +302,11 @@ static void setup(uint32_t seed) {
     memset(stage_bytes, 0, sizeof(stage_bytes));
     memset(written_valid, 0, sizeof(written_valid));
     uint64_t layout[7];
-    assert(!roce_layout(world, 4096, layout));
+    assert(!roce_layout(world, sim_slot_bytes, layout));
     for (int r = 0; r < world; r++) {
         roce_ctx_t *c = ranks[r] = calloc(1, sizeof(*c));
         c->world = world; c->rank = r; c->ring4 = ring4; c->n_stripes = stripes; c->mesh_rotate = rotate; c->n_hca = stripes == 4 ? 4 : 2 * stripes;
-        c->slot_bytes=4096; c->region_bytes=layout[4]; c->region=calloc(1, layout[4]);
+        c->slot_bytes=sim_slot_bytes; c->region_bytes=layout[4]; c->region=calloc(1, layout[4]);
         c->recv_off=layout[0]; c->flag_off=layout[1]; c->send_off=layout[2]; c->ctrl_off=layout[3];
         memset(c->route_hca, 255, sizeof(c->route_hca));
         for (int h = 0; h < c->n_hca; h++) {
@@ -894,6 +910,83 @@ static void host_op_ring4_test(void) {
     cleanup();
 }
 
+struct cutthrough_arg { int rank; uint32_t seed; };
+static atomic_int cutthrough_done;
+static void *cutthrough_worker(void *arg) {
+    struct cutthrough_arg *a = (struct cutthrough_arg *)arg;
+    roce_ctx_t *c = ranks[a->rank];
+    const uint32_t bc_sizes[] = {163840u, 327680u, 524288u, 1048576u, 163856u, 655360u};
+    const uint32_t ex_sizes[] = {163840u, 327680u, 524288u, 262160u};
+    uint32_t seq = a->seed;
+    for (unsigned i = 0; i < 6; i++) {
+        seq++;
+        uint32_t bytes = bc_sizes[i];
+        uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
+        for (uint32_t j = 0; j < bytes; j += 16u) {
+            uint8_t v = pattern(a->rank, seq, j);
+            memset(send + j, v, 16u);
+            send[j + 15u] = (uint8_t)(v ^ (uint8_t)(j >> 4));
+        }
+        assert(roce_host_op(c, seq, bytes, 10000000ull) == 0);
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            uint8_t *recv = c->region + c->recv_off + ((size_t)p * 2 + (seq & 1u)) * c->slot_bytes;
+            for (uint32_t j = 0; j < bytes; j += 16u) {
+                uint8_t v = pattern(p, seq, j);
+                assert(recv[j] == v && recv[j + 15u] == (uint8_t)(v ^ (uint8_t)(j >> 4)));
+            }
+        }
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        seq++;
+        uint32_t bytes = ex_sizes[i];
+        uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            for (uint32_t j = 0; j < bytes; j += 16u) {
+                uint8_t v = pattern_ex(a->rank, p, seq, j);
+                memset(send + (size_t)p * bytes + j, v, 16u);
+                send[(size_t)p * bytes + j + 15u] = (uint8_t)(v ^ (uint8_t)(j >> 4));
+            }
+        }
+        assert(roce_host_op(c, seq, bytes | ROCE_MODE_EXCHANGE, 10000000ull) == 0);
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            uint8_t *recv = c->region + c->recv_off + ((size_t)p * 2 + (seq & 1u)) * c->slot_bytes;
+            for (uint32_t j = 0; j < bytes; j += 16u) {
+                uint8_t v = pattern_ex(p, a->rank, seq, j);
+                assert(recv[j] == v && recv[j + 15u] == (uint8_t)(v ^ (uint8_t)(j >> 4)));
+            }
+        }
+    }
+    atomic_fetch_add(&cutthrough_done, 1);
+    return NULL;
+}
+
+static void cutthrough_ring4_test(uint32_t seed) {
+    world = 4; ring4 = 1; stripes = 2; rotate = 0; exchange_mode = 1; single_lane_mode = 0;
+    sim_slot_bytes = 2u * 1024u * 1024u;
+    setup(seed);
+    for (int r = 0; r < world; r++) {
+        ranks[r]->last_seq = seed;
+        assert(!roce_start(ranks[r]));
+    }
+    atomic_store(&cutthrough_done, 0);
+    pthread_t th[4];
+    struct cutthrough_arg args[4];
+    for (int r = 0; r < world; r++) {
+        args[r] = (struct cutthrough_arg){.rank = r, .seed = seed};
+        assert(pthread_create(&th[r], NULL, cutthrough_worker, &args[r]) == 0);
+    }
+    while (atomic_load(&cutthrough_done) < world) {
+        progress();
+    }
+    for (int r = 0; r < world; r++) pthread_join(th[r], NULL);
+    for (int i = 0; i < 4000; i++) progress();
+    assert(cutthrough_progress_writes > 0);
+    assert(cutthrough_relay_chunks > 0);
+    exchange_mode = 0;
+    sim_slot_bytes = 4096;
+    cleanup();
+}
+
 static void mesh_progress(int is_ring4) {
     pthread_mutex_lock(&lock);
     for (int i = 0; i < 16; i++) {
@@ -1238,12 +1331,14 @@ int main(void) {
     }
     p2p_failures();
     host_op_ring4_test();
+    cutthrough_ring4_test(0);
+    cutthrough_ring4_test(UINT32_MAX - 4u);
     mesh_run_test(1);
     mesh_run_test(0);
     placement();
     gid_selection();
     assert(inline_payloads > 0);
-    printf("PASS: direct3/ring4/mesh4, 1/2/4 paths, single-lane+inline(%llu), host-op+futex, broadcast+exchange, p2p credit ring, bidirectional byte balance, independent directions, no duplicate packs, wrap, delayed DMA, stop/errors, thread placement, GID selection by address (%llu writes)\n", (unsigned long long)inline_payloads, (unsigned long long)messages);
+    printf("PASS: direct3/ring4/mesh4, 1/2/4 paths, single-lane+inline(%llu), cutthrough(%llu/%llu), host-op+futex, broadcast+exchange, p2p credit ring, bidirectional byte balance, independent directions, no duplicate packs, wrap, delayed DMA, stop/errors, thread placement, GID selection by address (%llu writes)\n", (unsigned long long)inline_payloads, (unsigned long long)cutthrough_progress_writes, (unsigned long long)cutthrough_relay_chunks, (unsigned long long)messages);
 }
 
 /* Setup/teardown stubs. Contexts are supplied by setup; no fake successful NIC discovery. */

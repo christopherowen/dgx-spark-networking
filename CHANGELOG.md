@@ -1,6 +1,44 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-17)
+
+- **Cut-through chunked `ring4` relay in `roce_ctx_t`.** For 4-node switchless
+  ring payloads `>= 64 KiB` (`all_reduce`, `all_gather`, `reduce_scatter`,
+  `exchange`, and `roce_host_op`), `post_op` interleaves the opposite-rank
+  relayed half first in adaptive chunks (`32 KiB` / `64 KiB` / `128 KiB`) with
+  8-byte progress words on cache line 1 (`+64 B`) of the 128-byte flag slot
+  (disjoint from GPU flags at `+0 B`, zero ABI or layout change). Neighbours
+  begin hop-2 forwarding on the first chunk and coalesce contiguous arrived
+  chunks instead of waiting for the full hop-1 transfer. `ROCE_SEND_DEPTH` is
+  raised from 256 to 512.
+- **Single-lane mode (`ROCE_MODE_SINGLE_LANE`) and 256 B inline RDMA.**
+  Small payloads (`<= 256 B`) use `IBV_SEND_INLINE` (clamped to the HCA's
+  negotiated `max_inline_data`). Multi-stripe topologies (`n_stripes == 2`,
+  `!mesh_rotate`) automatically use single-lane posting and flag waits for
+  collectives `<= SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES` (default `4096`; `0`
+  disables), halving doorbells, CQ completions, and flag polls on small decode
+  collectives while keeping larger collectives dual-rail.
+- **Event-driven futex idle parking and prefill poll-busy mode.**
+  `roce_ctx_t` and `roce_p2p_ctx_t` park on `FUTEX_WAIT_PRIVATE` after
+  `SPARKNET_ROCE_IDLE_SPIN_MS`, woken lock-free via `roce_wake_all()`
+  (`SPARKNET_ROCE_HOST_WAKE=1`), with `roce_host_busy_*` /
+  `roce_host_poll_busy_*` refcounted active-step guards and distinct fast-CPU
+  claiming across co-located proxy contexts (`SPARKNET_ROCE_QP_TIMEOUT`,
+  `SPARKNET_ROCE_PROXY_RT_PRIO`).
+- **Native C/CUDA API (`make lib`), `roce_host_op()`, and Direct-MR 4-node mesh
+  (`roce_mesh_t`).**
+  - `include/sparknet_roce_proxy.h`, `include/sparknet_roce_device.cuh`,
+    `include/sparknet_roce_mesh.h`, and `make lib` (`libsparknet_roce.so` /
+    `libsparknet_roce.a`).
+  - `roce_host_op()` (C and `Proxy.host_op()` in Python) runs synchronous
+    host-side collectives over `roce_ctx_t`.
+  - `roce_mesh_t` registers caller-owned GPU-visible slabs across all local
+    HCAs for arbitrary-offset Direct-MR `RDMA_WRITE` + inline 8-byte flag,
+    dual-PCIe-rail 400 Gb/s `ring4` striping, 64×256 KiB 3-tier cut-through
+    opposite-rank relay (`32 KiB` / `128 KiB` / `256 KiB`), and pure-RDMA
+    control broadcast (`rank 0 -> 1..3`).
+
+## 0.6.0 (2026-11-24)
 
 - **The renderer is the one source of the fabric's settings.** Behind a
   switch both backends mark RoCE with traffic class 106 (DSCP 26,

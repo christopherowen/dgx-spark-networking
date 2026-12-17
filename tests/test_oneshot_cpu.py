@@ -98,6 +98,19 @@ class KernelFamilyTest(unittest.TestCase):
                        "#define ROCE_FLAG_STRIDE 128", "#define ROCE_HCA_COUNT 4", "#define ROCE_NEIGHBOR_LANES 2"):
             self.assertIn(define, source)
         self.assertEqual(source.count("{"), source.count("}"), "unbalanced braces in the device header")
+        # Single-lane mode threshold and ring4 defines.
+        ring4_src = device.render_source(world_size=4, rank=1, slots=2, flag_stride=128, hca_count=4, neighbor_lanes=2,
+                                         ring4=True, single_lane_max_bytes=4096)
+        self.assertIn("#define ROCE_RING4 1", ring4_src)
+        self.assertIn("#define ROCE_SINGLE_LANE_MAX_BYTES 4096", ring4_src)
+        self.assertIn("#define ROCE_MODE_SINGLE_LANE 0x40000000u", ring4_src)
+        self.assertEqual(device.default_single_lane_max_bytes(2, True), 4096)
+        self.assertEqual(device.default_single_lane_max_bytes(1, True), 0)
+        self.assertEqual(device.default_single_lane_max_bytes(4, False), 0)
+        with unittest.mock.patch.dict(os.environ, {"SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES": "12288"}):
+            self.assertEqual(device.default_single_lane_max_bytes(2, True), 12288)
+        with unittest.mock.patch.dict(os.environ, {"SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES": "0"}):
+            self.assertEqual(device.default_single_lane_max_bytes(2, True), 0)
         # The protocol's memory ordering and rounding, as the qualified kernels spell them.
         for ptx in ("ld.relaxed.gpu.global.u32", "ld.relaxed.sys.global.u32", "atom.relaxed.gpu.global.add.u32",
                     "st.release.gpu.global.u32", "st.relaxed.sys.global.u32", "fence.sc.sys;", "fence.sc.gpu;",

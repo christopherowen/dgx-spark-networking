@@ -208,8 +208,12 @@ def load() -> ctypes.CDLL:
         lib.roce_host_busy_enter.argtypes = []
         lib.roce_host_busy_exit.restype = None
         lib.roce_host_busy_exit.argtypes = []
+        lib.roce_host_busy_exit_cb.restype = None
+        lib.roce_host_busy_exit_cb.argtypes = [ctypes.c_void_p]
         lib.roce_get_host_busy.restype = ctypes.c_int
         lib.roce_get_host_busy.argtypes = []
+        lib.roce_host_op.restype = ctypes.c_int
+        lib.roce_host_op.argtypes = [p, ctypes.c_uint32, ctypes.c_uint32, u64]
         lib.roce_host_poll_busy_enter.restype = None
         lib.roce_host_poll_busy_enter.argtypes = []
         lib.roce_host_poll_busy_exit.restype = None
@@ -375,6 +379,11 @@ class Proxy:
     def stop(self) -> None:
         """Stop the proxy thread; ``start`` resumes from the last posted op."""
         self._lib.roce_stop(self._ctx)
+
+    def host_op(self, seq: int, raw_nbytes: int, timeout_us: int = 10_000_000) -> None:
+        """Run one synchronous host-side collective through the proxy."""
+        if self._lib.roce_host_op(self._ctx, int(seq), int(raw_nbytes), int(timeout_us)) != 0:
+            raise RuntimeError(f"RoCE host collective failed: {self.error()}")
 
     def failed(self) -> bool:
         """True once the proxy thread has stopped on an error."""

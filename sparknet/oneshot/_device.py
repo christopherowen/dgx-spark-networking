@@ -18,9 +18,11 @@ device buffers and with ``roce_ptr`` on the pinned region's base address.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 
 PACK_BYTES = 16
+DEFAULT_SINGLE_LANE_MAX_BYTES = 4096
 
 # Functions the kernels call. Kept in one place so a test can check the
 # header defines each of them.
@@ -76,6 +78,7 @@ _HEADER = r"""
 // buffer arguments.
 #define ROCE_PACK_BYTES 16
 #define ROCE_MODE_EXCHANGE 0x80000000u
+#define ROCE_MODE_SINGLE_LANE 0x40000000u
 
 typedef unsigned int roce_u32;
 typedef unsigned char roce_byte;
@@ -247,9 +250,15 @@ __device__ __forceinline__ roce_u32 roce_doorbell(void *stage_counter, roce_u32 
     roce_fence_sc_sys();
     roce_u32 prior = roce_atomic_add_relaxed_gpu_u32(stage_counter, 1u);
     if ((prior + 1u) % grid == 0u) {
+        roce_u32 raw = nbytes;
+#if ROCE_SINGLE_LANE_MAX_BYTES > 0
+        if ((raw & ~(ROCE_MODE_EXCHANGE | ROCE_MODE_SINGLE_LANE)) <= (roce_u32)ROCE_SINGLE_LANE_MAX_BYTES) {
+            raw |= ROCE_MODE_SINGLE_LANE;
+        }
+#endif
         long long slot = (long long)(seq & 1u);
-        roce_st_relaxed_sys_u32(ctrl + 4, nbytes);
-        roce_st_relaxed_sys_u32(ctrl + 16 + slot * 4, nbytes);
+        roce_st_relaxed_sys_u32(ctrl + 4, raw);
+        roce_st_relaxed_sys_u32(ctrl + 16 + slot * 4, raw);
         roce_fence_sc_sys();
         roce_st_relaxed_sys_u32(ctrl, seq);
         return 1u;
@@ -272,13 +281,22 @@ __device__ __forceinline__ roce_u32 roce_doorbell_exchange(void *stage_counter, 
 // traced kernel passes block 0's trace record, which gets every lane's
 // arrival time.
 __device__ __forceinline__ void roce_wait_flags(int tidx, const roce_byte *flags, roce_u32 seq, roce_byte *ctrl,
-                                                roce_byte *trace_record = nullptr) {
+                                                roce_byte *trace_record = nullptr, roce_u32 nbytes = 0xFFFFFFFFu) {
     if (tidx < ROCE_WORLD * ROCE_HCA_COUNT) {
         int peer = tidx / ROCE_HCA_COUNT;
         int hca = tidx - peer * ROCE_HCA_COUNT;
         bool active = peer != ROCE_RANK;
 #if ROCE_NEIGHBOR_LANES != ROCE_HCA_COUNT
         active = active && ((peer == (ROCE_RANK + 2) % ROCE_WORLD) || (hca < ROCE_NEIGHBOR_LANES));
+#endif
+#if ROCE_SINGLE_LANE_MAX_BYTES > 0
+        if (nbytes <= (roce_u32)ROCE_SINGLE_LANE_MAX_BYTES) {
+#if ROCE_RING4
+            active = active && (hca < ((peer == (ROCE_RANK + 2) % ROCE_WORLD) ? 2 : 1));
+#else
+            active = active && (hca == 0);
+#endif
+        }
 #endif
         if (active) {
             long long slot = (long long)(seq & 1u);
@@ -333,15 +351,21 @@ __device__ __forceinline__ void roce_wait_device_eq(const void *word, roce_u32 s
 // device-memory waits share its timeout and stop the GPU only after it.
 __device__ __forceinline__ void roce_wait_peers(int block, int tidx, const roce_byte *flags, roce_u32 seq,
                                                 roce_byte *ctrl, const void *rung, const void *arrival,
-                                                roce_byte *trace_record = nullptr) {
+                                                roce_byte *trace_record = nullptr, roce_u32 nbytes = 0xFFFFFFFFu) {
     if (block == 0) {
         if (tidx < ROCE_WORLD * ROCE_HCA_COUNT) {
             roce_wait_device_eq(rung, seq, ctrl);
-            roce_wait_flags(tidx, flags, seq, ctrl, trace_record);
+            roce_wait_flags(tidx, flags, seq, ctrl, trace_record, nbytes);
         }
     } else if (tidx == 0) {
         roce_wait_device_eq(arrival, seq, ctrl);
     }
+}
+
+__device__ __forceinline__ void roce_wait_peers(int block, int tidx, const roce_byte *flags, roce_u32 seq,
+                                                roce_byte *ctrl, const void *rung, const void *arrival,
+                                                roce_u32 nbytes) {
+    roce_wait_peers(block, tidx, flags, seq, ctrl, rung, arrival, nullptr, nbytes);
 }
 
 // Phase 5: the last block to finish publishes the next epoch; returns 1 in
@@ -737,8 +761,31 @@ __device__ __forceinline__ void roce_p2p_ack_doorbell(void *ack_counter, roce_u3
 """
 
 
+def default_single_lane_max_bytes(hca_count: int, ring4: bool = False) -> int:
+    """Resolve the single-lane payload threshold for a multi-stripe topology.
+
+    Reads ``SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES`` (``0`` disables); defaults to
+    4096 bytes on 2-stripe links when ``SPARKNET_ROCE_MESH_ROTATE`` is off.
+    """
+    if int(hca_count) <= 1 or os.getenv("SPARKNET_ROCE_MESH_ROTATE") == "1":
+        return 0
+    if not ring4 and int(hca_count) > 2:
+        return 0
+    raw = os.getenv("SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES")
+    if raw is None or not raw.strip():
+        return DEFAULT_SINGLE_LANE_MAX_BYTES
+    try:
+        value = int(raw, 0)
+    except ValueError:
+        raise ValueError("SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES must be an integer >= 0") from None
+    if value < 0 or value > 65536:
+        raise ValueError("SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES must be between 0 and 65536")
+    return value
+
+
 def render_source(*, world_size: int, rank: int, slots: int, flag_stride: int, hca_count: int, neighbor_lanes: int,
-                  trace: Mapping[str, int] | None = None) -> str:
+                  trace: Mapping[str, int] | None = None, ring4: bool = False,
+                  single_lane_max_bytes: int = 0) -> str:
     """The header for one launcher specialization, constants first.
 
     ``trace`` is the trace record layout (``sparknet.oneshot.trace.device_defines()``)
@@ -751,6 +798,8 @@ def render_source(*, world_size: int, rank: int, slots: int, flag_stride: int, h
         "ROCE_FLAG_STRIDE": int(flag_stride),
         "ROCE_HCA_COUNT": int(hca_count),
         "ROCE_NEIGHBOR_LANES": int(neighbor_lanes),
+        "ROCE_RING4": 1 if ring4 else 0,
+        "ROCE_SINGLE_LANE_MAX_BYTES": max(0, int(single_lane_max_bytes)),
         "ROCE_TRACE": 1 if trace else 0,
     }
     if trace:
@@ -758,4 +807,10 @@ def render_source(*, world_size: int, rank: int, slots: int, flag_stride: int, h
     return "".join(f"#define {name} {value}\n" for name, value in defines.items()) + _HEADER
 
 
-__all__ = ["FUNCTIONS", "PACK_BYTES", "render_source"]
+__all__ = [
+    "DEFAULT_SINGLE_LANE_MAX_BYTES",
+    "FUNCTIONS",
+    "PACK_BYTES",
+    "default_single_lane_max_bytes",
+    "render_source",
+]
