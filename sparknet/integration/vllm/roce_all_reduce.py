@@ -378,7 +378,31 @@ class SparknetOneShotAllReduce:
         self.direct_mesh.exchange_into(send, recv, copy_self=True)
         return recv
 
+    def should_broadcast(self, inp: torch.Tensor) -> bool:
+        if self.disabled:
+            return False
+        if inp.is_contiguous():
+            flat = inp.view(-1)
+            sliced = os.environ.get("SPARKNET_ROCE_SLICED_ALLGATHER", "1") != "0"
+            if (
+                self.world_size * flat.numel() * flat.element_size() <= self._max_collective_bytes()
+                and self._runtime.should_all_gather(flat, 0, sliced=sliced)
+            ):
+                return True
+        return self._can_use_direct_mesh(inp)
+
     def broadcast(self, inp: torch.Tensor, src: int = 0) -> torch.Tensor:
+        if inp.is_contiguous():
+            flat = inp.view(-1)
+            sliced = os.environ.get("SPARKNET_ROCE_SLICED_ALLGATHER", "1") != "0"
+            if (
+                self.world_size * flat.numel() * flat.element_size() <= self._max_collective_bytes()
+                and self._runtime.should_all_gather(flat, 0, sliced=sliced)
+            ):
+                gathered = self._runtime.all_gather(flat, dim=0, sliced=sliced)
+                if self.rank != src:
+                    flat.copy_(gathered.view(self.world_size, -1)[src])
+                return inp
         assert self.direct_mesh is not None
         self.direct_mesh.broadcast_into(inp, src=src)
         return inp

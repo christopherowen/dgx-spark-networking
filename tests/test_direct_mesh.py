@@ -39,6 +39,8 @@ class DirectMeshExportTest(unittest.TestCase):
         self.assertIn("0 < inp.shape[0] <= self.world_size * rows", src)
         self.assertIn("return recv", src)
         self.assertNotIn("return recv.reshape(inp.shape)", src)
+        self.assertIn("def should_broadcast(", src)
+        self.assertIn("self.direct_mesh.broadcast_into(", src)
 
     def test_roce_mesh_header_declares_v2_collectives_and_worker(self) -> None:
         hdr = (
