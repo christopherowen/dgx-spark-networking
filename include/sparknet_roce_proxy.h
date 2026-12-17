@@ -1,12 +1,16 @@
 /* Public C/C++ interface for sparknet's one-shot RoCE proxy (ABI 10).
  *
  * Plain C with no CUDA or Python dependency. Build libsparknet_roce.so / .a
- * from sparknet/oneshot/_roce_proxy.c with -libverbs -lpthread.
+ * from sparknet/oneshot/_roce_proxy.c and _roce_config.c with -libverbs -lpthread.
  */
 #ifndef SPARKNET_ROCE_PROXY_H
 #define SPARKNET_ROCE_PROXY_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+#include "sparknet_config.h"
+#include "sparknet_version.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +33,32 @@ extern "C" {
 #define SPARKNET_ROCE_P2P_SLOTS 4
 #define SPARKNET_ROCE_P2P_ABI_VERSION 1
 
+/* Named stat selectors for roce_stat(), roce_hca_stat(), roce_p2p_stat(). */
+typedef enum sparknet_roce_stat_e {
+    SPARKNET_ROCE_STAT_OPS_POSTED = 0,
+    SPARKNET_ROCE_STAT_WRITES_COMPLETED = 1,
+    SPARKNET_ROCE_STAT_LAST_SEQ = 2,
+    SPARKNET_ROCE_STAT_N_STRIPES = 3,
+    SPARKNET_ROCE_STAT_MESH_ROTATE = 4,
+    SPARKNET_ROCE_STAT_PROXY_CPU_COUNT = 5,
+    SPARKNET_ROCE_STAT_PROXY_CPU_OBSERVED_PLUS1 = 6,
+} sparknet_roce_stat_t;
+
+typedef enum sparknet_roce_hca_stat_e {
+    SPARKNET_ROCE_HCA_STAT_WRITES_COMPLETED = 0,
+    SPARKNET_ROCE_HCA_STAT_BYTES_POSTED = 1,
+    SPARKNET_ROCE_HCA_STAT_GID_INDEX = 2,
+} sparknet_roce_hca_stat_t;
+
+typedef enum sparknet_roce_p2p_stat_e {
+    SPARKNET_ROCE_P2P_STAT_SENDS_POSTED = 0,
+    SPARKNET_ROCE_P2P_STAT_ACKS_POSTED = 1,
+    SPARKNET_ROCE_P2P_STAT_WRITES_COMPLETED = 2,
+    SPARKNET_ROCE_P2P_STAT_N_STRIPES = 3,
+    SPARKNET_ROCE_P2P_STAT_PROXY_CPU_COUNT = 4,
+    SPARKNET_ROCE_P2P_STAT_PROXY_CPU_OBSERVED_PLUS1 = 5,
+} sparknet_roce_p2p_stat_t;
+
 typedef struct roce_ctx_s roce_ctx_t;
 typedef struct roce_p2p_ctx_s roce_p2p_ctx_t;
 
@@ -43,6 +73,10 @@ roce_ctx_t *roce_create(int world, int rank, const char *const *hca_names, int n
                         int traffic_class, int ring4,
                         void *region, uint64_t region_bytes,
                         uint64_t slot_bytes, char *err, uint64_t err_len);
+
+roce_ctx_t *roce_create_from_config(const sparknet_rank_config_t *cfg,
+                                    void *region, uint64_t region_bytes,
+                                    uint64_t slot_bytes, char *err, size_t err_cap);
 
 int roce_local_blob(roce_ctx_t *c, void *out, uint64_t out_len);
 int roce_connect(roce_ctx_t *c, const void *blobs, uint64_t blobs_len);
@@ -86,6 +120,9 @@ roce_p2p_ctx_t *roce_p2p_create(int world, int rank, const char *const *hca_name
                                 int traffic_class,
                                 void *region, uint64_t region_bytes,
                                 uint64_t slot_bytes, char *err, uint64_t err_len);
+roce_p2p_ctx_t *roce_p2p_create_from_config(const sparknet_rank_config_t *cfg,
+                                            void *region, uint64_t region_bytes,
+                                            uint64_t slot_bytes, char *err, size_t err_cap);
 int roce_p2p_local_blob(roce_p2p_ctx_t *c, void *out, uint64_t out_len);
 int roce_p2p_connect(roce_p2p_ctx_t *c, const void *blobs, uint64_t blobs_len);
 int roce_p2p_start(roce_p2p_ctx_t *c);

@@ -25,8 +25,10 @@ jobs:
           ruff check sparknet tests benchmarks examples
       - name: Compile every module
         run: python3 -m compileall -q sparknet tests benchmarks examples
-      - name: Unit tests and the proxy simulator
-        run: python3 -m unittest discover -s tests -v
+      - name: Unit tests, C/C++17 API tests, and the proxy simulator
+        run: |
+          python3 -m unittest discover -s tests -v
+          make test-c
       - name: CLI smoke from the checkout
         run: |
           python3 -m sparknet.cli topology validate sparknet/topology/examples/tp4-ring.json --transport oneshot-ring4
@@ -51,6 +53,7 @@ jobs:
           "$sparknet" policy show --profile tp4-ring > /dev/null
           "$sparknet" probe render-command nodes.json dgx4 --transport oneshot-ring4 --profile tp4-ring --image example:tag -- --benchmark | grep -q -- '--benchmark$'
           "$sparknet" probe gpudirect > /dev/null
+          test -f "$("$sparknet" paths --include)/sparknet.hpp"
       - name: Validate JSON, patch series and whitespace
         run: |
           git diff --check

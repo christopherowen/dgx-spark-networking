@@ -4,13 +4,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sparknet_config.h"
+#include "sparknet_version.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Direct-MR 4-node RoCE mesh with 1-hop direct neighbor RDMA, 2-hop cut-through
- * 128 KiB pipelined dual-path relay for switchless tp4-ring (ring4=1), switched
- * K4 direct mode (ring4=0), and an RDMA control broadcast channel (rank 0 -> 1..3).
+/* Direct-MR 4-node RoCE mesh with 1-hop direct neighbor RDMA, 2-hop 3-tier
+ * cut-through pipelined dual-path relay (64 x 256 KiB staging slots) for
+ * switchless tp4-ring (ring4=1), switched K4 direct mode (ring4=0), and an
+ * RDMA control broadcast channel (rank 0 -> 1..3).
  */
 #define SPARKNET_ROCE_MESH_ABI_VERSION 1
 #define SPARKNET_ROCE_MESH_WORLD 4
@@ -20,10 +24,18 @@ extern "C" {
 #define SPARKNET_ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define SPARKNET_ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
 
+typedef enum sparknet_roce_mesh_stat_e {
+    SPARKNET_ROCE_MESH_STAT_DIRECT_WRITES_POSTED = 0,
+    SPARKNET_ROCE_MESH_STAT_RELAY_CHUNKS_FORWARDED = 1,
+    SPARKNET_ROCE_MESH_STAT_CTRL_SENDS_POSTED = 2,
+    SPARKNET_ROCE_MESH_STAT_PROXY_CPU_OBSERVED_PLUS1 = 3,
+} sparknet_roce_mesh_stat_t;
+
 typedef struct roce_mesh roce_mesh_t;
 
 int roce_mesh_abi_version(void);
 int roce_mesh_blob_size(void);
+uint64_t roce_mesh_blob_bytes(void);
 
 /* Create a Direct-MR mesh on caller's already-allocated GPU-visible slab.
  *
@@ -35,7 +47,7 @@ int roce_mesh_blob_size(void);
  *   ring4=1 with n_stripes=2 (dual-PCIe-lane ConnectX-7 ports), direct rail 0
  *   and relay hop-1 use lane 0 while direct rail 1 and relay hop-2 use lane 1,
  *   saturating both 100G PCIe lanes (200 Gb/s per neighbor, 400 Gb/s per node).
- * out_blob: receives this rank's exchange blob (roce_mesh_blob_size() bytes).
+ * out_blob: receives this rank's exchange blob (roce_mesh_blob_bytes() bytes).
  */
 roce_mesh_t *roce_mesh_create(
     int rank,
@@ -55,7 +67,17 @@ roce_mesh_t *roce_mesh_create(
     size_t err_cap
 );
 
-/* Connect all QPs from the gathered [world * roce_mesh_blob_size()] blobs. */
+/* Create a Direct-MR mesh from a parsed sparknet_rank_config_t. */
+roce_mesh_t *roce_mesh_create_from_config(
+    const sparknet_rank_config_t *cfg,
+    void *slab_ptr,
+    size_t slab_bytes,
+    void *out_blob,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Connect all QPs from the gathered [world * roce_mesh_blob_bytes()] blobs. */
 int roce_mesh_connect(roce_mesh_t *m, const void *all_blobs, size_t blobs_bytes);
 
 /* Start the 2-hop relay thread (no-op when ring4 == 0). */
@@ -66,8 +88,9 @@ void roce_mesh_destroy(roce_mesh_t *m);
 /* Direct-MR RDMA write from local slab + inline 8-byte flag into remote slab.
  * On ring4=1:
  *   - CW/CCW neighbors use 1-hop direct RDMA write on direct_qp[dir][rail & 1].
- *   - Opposite rank (rank ^ 2) uses 2-hop cut-through 512 KiB pipelined relay:
- *     rail 0 via CW neighbor, rail 1 via CCW neighbor.
+ *   - Opposite rank (rank ^ 2) uses 2-hop 3-tier cut-through pipelined relay
+ *     (up to 256 KiB chunks across 64 staging slots): rail 0 via CW neighbor,
+ *     rail 1 via CCW neighbor.
  * On ring4=0: all peers use 1-hop direct RDMA write on direct_qp[peer][rail & 1].
  * Returns 0 on success, -1 on error (see roce_mesh_error).
  */

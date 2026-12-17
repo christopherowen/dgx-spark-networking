@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from sparknet import __version__
+from sparknet import native as native_paths
 from sparknet.nccl import patchset, profiles as nccl_profiles
 from sparknet.policy import CollectivePolicy, policy_for_profile
 from sparknet.probe import fleet, summary
@@ -432,7 +433,24 @@ def parser() -> argparse.ArgumentParser:
     pc = pr.add_parser("collectives", help="run the probe on this rank (needs torch)")
     pc.add_argument("probe_args", nargs=argparse.REMAINDER)
     pc.set_defaults(func=cmd_probe_collectives)
+
+    pt = sub.add_parser("paths", help="native C/C++/CUDA header and C source paths for downstream builds")
+    pgroup = pt.add_mutually_exclusive_group()
+    pgroup.add_argument("--include", action="store_true", help="print include directory")
+    pgroup.add_argument("--sources", action="store_true", help="print C source files")
+    pgroup.add_argument("--cflags", action="store_true", help="print -I include flag")
+    pgroup.add_argument("--ldflags", action="store_true", help="print linker flags")
+    pgroup.add_argument("--json", action="store_true", help="print all paths as JSON")
+    pt.set_defaults(func=cmd_paths)
     return p
+
+
+def cmd_paths(args) -> int:
+    argv = []
+    for flag in ("include", "sources", "cflags", "ldflags", "json"):
+        if getattr(args, flag, False):
+            argv.append(f"--{flag}")
+    return native_paths.main(argv)
 
 
 def split_pass_through(argv: list[str]) -> tuple[list[str], list[str] | None]:

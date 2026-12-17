@@ -38,7 +38,8 @@ class ProxySimulatorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="roce-proxy-") as tmp:
             binary = str(Path(tmp) / "simulate")
             build = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-g", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                                    "-fsanitize=address,undefined", "-pthread", "-I" + str(SIM), str(SIM / "simulate.c"),
+                                    "-fsanitize=address,undefined", "-pthread", "-I" + str(ROOT / "include"), "-I" + str(SIM),
+                                    str(SIM / "simulate.c"), str(ROCE / "_roce_config.c"),
                                     "-o", binary], capture_output=True, text=True, timeout=120)
             self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run([binary], capture_output=True, text=True, timeout=300)

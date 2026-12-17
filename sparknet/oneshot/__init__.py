@@ -19,12 +19,31 @@ launchers are prepared.
 
 from __future__ import annotations
 
-from ._proxy import set_host_wake, wake_all as wake_proxies
+from collections.abc import Callable
+
 from ._freeze import (
     KernelResolutionFrozenError,
     freeze_kernel_resolution,
     kernel_resolution_frozen,
     thaw_kernel_resolution,
+)
+from ._proxy import (
+    HostBusyCallbacks,
+    abi_version as proxy_abi_version,
+    get_host_busy,
+    get_host_busy_callbacks,
+    get_host_poll_busy,
+    get_host_wake,
+    host_busy,
+    host_busy_enter,
+    host_busy_exit,
+    host_busy_exit_cb_addr,
+    host_poll_busy_enter,
+    host_poll_busy_exit,
+    host_poll_busy_exit_cb_addr,
+    is_loaded as proxy_loaded,
+    set_host_wake,
+    wake_all as wake_proxies,
 )
 from .p2p import (
     DEFAULT_P2P_PACK_BYTES,
@@ -44,6 +63,26 @@ from .runtime import (
     is_supported,
 )
 
+
+def collective_kernel_builders() -> dict[str, Callable]:
+    """Return the four TileLang collective kernel builders keyed by collective name.
+
+    Intended for downstream kernel-inspection and PDL-verification suites so
+    they do not need to import private ``_*_tilelang`` modules directly.
+    """
+    from ._allgather_tilelang import _build as build_allgather
+    from ._exchange_tilelang import _build as build_exchange
+    from ._oneshot_tilelang import _build as build_allreduce
+    from ._reducescatter_tilelang import _build as build_reducescatter
+
+    return {
+        "allreduce": build_allreduce,
+        "allgather": build_allgather,
+        "reducescatter": build_reducescatter,
+        "exchange": build_exchange,
+    }
+
+
 __all__ = [
     "API_VERSION",
     "AllReduce",
@@ -52,16 +91,31 @@ __all__ = [
     "DEFAULT_P2P_PACK_BYTES",
     "DEFAULT_P2P_SLOT_BYTES",
     "DEFAULT_P2P_TIMEOUT_MS",
+    "HostBusyCallbacks",
     "KernelResolutionFrozenError",
     "P2P",
     "SUPPORTED_DTYPES",
     "SUPPORTED_WORLD_SIZES",
     "TOPOLOGIES",
+    "collective_kernel_builders",
     "discover_hcas",
     "freeze_kernel_resolution",
-    "set_host_wake",
-    "wake_proxies",
+    "get_host_busy",
+    "get_host_busy_callbacks",
+    "get_host_poll_busy",
+    "get_host_wake",
+    "host_busy",
+    "host_busy_enter",
+    "host_busy_exit",
+    "host_busy_exit_cb_addr",
+    "host_poll_busy_enter",
+    "host_poll_busy_exit",
+    "host_poll_busy_exit_cb_addr",
     "is_supported",
     "kernel_resolution_frozen",
+    "proxy_abi_version",
+    "proxy_loaded",
+    "set_host_wake",
     "thaw_kernel_resolution",
+    "wake_proxies",
 ]
