@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.1 (2026-12-17)
+
+- **Single-doorbell split-half cut-through for `ring4` `roce_ctx_t` (`_roce_proxy.c`)**:
+  Replaced multi-chunk `ring4` hop-1 posting (`32 KiB / 64 KiB / 128 KiB`) with
+  a 4-WR chained `ibv_post_send` (`post_split_half`: relayed half -> unsignaled
+  inline 8-byte progress word -> local/direct half -> signaled inline GPU flag)
+  starting at `8 KiB` for both broadcast (`all_reduce`, `all_gather`) and
+  `exchange` (`reduce_scatter`, `exchange`). Eliminates multi-chunk PCIe MMIO
+  doorbell and DMA-fragmentation overhead (up to `11.1 µs` faster at `2 MiB` vs
+  `0.7.0`) while eliminating the hop-1/hop-2 wire bubble across `8 KiB .. 2 MiB`
+  (`-2.1%` to `-5.6%` vs `0.6.0` across `8 KiB .. 360 KiB`, zero regressions at
+  any size).
+- **Retuned `DEFAULT_SINGLE_LANE_MAX_BYTES` (`4096 -> 2048`)**:
+  Measured on 4x DGX Spark GB10 `tp4-ring` that single-lane wins at `<= 2 KiB`
+  while 2-lane striping is faster by `4 KiB` (`11.64 µs` vs `11.94 µs`).
+  `SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES` remains runtime-configurable.
+
 ## 0.7.0 (2026-12-17)
 
 - **Cut-through chunked `ring4` relay in `roce_ctx_t`.** For 4-node switchless

@@ -22,7 +22,7 @@ import os
 from collections.abc import Mapping
 
 PACK_BYTES = 16
-DEFAULT_SINGLE_LANE_MAX_BYTES = 4096
+DEFAULT_SINGLE_LANE_MAX_BYTES = 2048
 
 # Functions the kernels call. Kept in one place so a test can check the
 # header defines each of them.
@@ -765,7 +765,7 @@ def default_single_lane_max_bytes(hca_count: int, ring4: bool = False) -> int:
     """Resolve the single-lane payload threshold for a multi-stripe topology.
 
     Reads ``SPARKNET_ROCE_SINGLE_LANE_MAX_BYTES`` (``0`` disables); defaults to
-    4096 bytes on 2-stripe links when ``SPARKNET_ROCE_MESH_ROTATE`` is off.
+    2048 bytes on 2-stripe links when ``SPARKNET_ROCE_MESH_ROTATE`` is off.
     """
     if int(hca_count) <= 1 or os.getenv("SPARKNET_ROCE_MESH_ROTATE") == "1":
         return 0

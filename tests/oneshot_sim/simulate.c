@@ -915,10 +915,10 @@ static atomic_int cutthrough_done;
 static void *cutthrough_worker(void *arg) {
     struct cutthrough_arg *a = (struct cutthrough_arg *)arg;
     roce_ctx_t *c = ranks[a->rank];
-    const uint32_t bc_sizes[] = {163840u, 327680u, 524288u, 1048576u, 163856u, 655360u};
-    const uint32_t ex_sizes[] = {163840u, 327680u, 524288u, 262160u};
+    const uint32_t bc_sizes[] = {8192u, 15360u, 30720u, 163840u, 524288u, 1048576u, 163856u};
+    const uint32_t ex_sizes[] = {8192u, 30720u, 163840u, 524288u, 262160u};
     uint32_t seq = a->seed;
-    for (unsigned i = 0; i < 6; i++) {
+    for (unsigned i = 0; i < 7; i++) {
         seq++;
         uint32_t bytes = bc_sizes[i];
         uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
@@ -936,7 +936,7 @@ static void *cutthrough_worker(void *arg) {
             }
         }
     }
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 5; i++) {
         seq++;
         uint32_t bytes = ex_sizes[i];
         uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
@@ -981,7 +981,7 @@ static void cutthrough_ring4_test(uint32_t seed) {
     for (int r = 0; r < world; r++) pthread_join(th[r], NULL);
     for (int i = 0; i < 4000; i++) progress();
     assert(cutthrough_progress_writes > 0);
-    assert(cutthrough_relay_chunks > 0);
+    assert(cutthrough_relay_chunks == 0);
     exchange_mode = 0;
     sim_slot_bytes = 4096;
     cleanup();
