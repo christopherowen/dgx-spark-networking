@@ -21,10 +21,8 @@ from torch.distributed import ProcessGroup
 from ._proxy import _traffic_class, load as _load_proxy_library
 from .runtime import (
     _gid_networks,
-    _peer_hca_names_from_env,
+    _resolve_hca_topology,
     _subnets_from_env,
-    discover_hcas,
-    resolve_topology,
 )
 
 ROCE_MESH_MAX_SEGS = 4
@@ -216,41 +214,32 @@ class DirectMesh:
         self._dev_ptr = ctypes.c_uint64(0)
 
         # Resolve fabric configuration identically to RoceAllReduce.
-        peer_map = _peer_hca_names_from_env()
-        if peer_map is not None:
-            topo = resolve_topology(self.world_size, self.rank, peer_map)
-            ring4 = 1 if topo == "ring4" else 0
-            hca_list: list[str] = []
-            for p in sorted(peer_map):
-                for name in peer_map[p]:
-                    if name not in hca_list:
-                        hca_list.append(name)
-            hca_names = tuple(hca_list)
-            n_stripes = max(len(v) for v in peer_map.values())
-            peer_indices = []
-            for p in range(self.world_size):
-                if p == self.rank or (ring4 == 1 and p == (self.rank ^ 2)):
-                    peer_indices.append(tuple(-1 for _ in range(n_stripes)))
-                else:
-                    names_p = peer_map[p]
-                    peer_indices.append(
-                        tuple(
-                            hca_names.index(names_p[i]) if i < len(names_p) else -1
-                            for i in range(n_stripes)
-                        )
+        topo = os.environ.get("SPARKNET_ROCE_TOPOLOGY", "").strip().lower()
+        if not topo:
+            topo = "direct"
+        env_hcas = os.environ.get("SPARKNET_ROCE_HCA", "").strip()
+        explicit_hcas = tuple(h.strip() for h in env_hcas.split(",") if h.strip()) if env_hcas else None
+        hca_names, peer_routes, n_stripes = _resolve_hca_topology(
+            world_size=self.world_size,
+            rank=self.rank,
+            hca_names=explicit_hcas,
+            peer_hca_names=None,
+            topology=topo,
+        )
+        ring4 = 1 if topo == "ring4" else 0
+        hca_index = {name: i for i, name in enumerate(hca_names)}
+        peer_indices = []
+        for p in range(self.world_size):
+            route = peer_routes[p]
+            if not route:
+                peer_indices.append(tuple(-1 for _ in range(n_stripes)))
+            else:
+                peer_indices.append(
+                    tuple(
+                        hca_index[route[i]] if i < len(route) else -1
+                        for i in range(n_stripes)
                     )
-        else:
-            ring4 = 0
-            hca_names = discover_hcas()
-            if not hca_names:
-                raise RuntimeError("DirectMesh found no active RoCE HCAs")
-            n_stripes = min(len(hca_names), 2)
-            peer_indices = [
-                tuple(-1 for _ in range(n_stripes))
-                if p == self.rank
-                else tuple(range(n_stripes))
-                for p in range(self.world_size)
-            ]
+                )
 
         subnets = _subnets_from_env()
         gid_nets = _gid_networks(hca_names, subnets)
