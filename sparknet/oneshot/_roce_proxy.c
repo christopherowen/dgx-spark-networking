@@ -3386,7 +3386,7 @@ typedef struct roce_mesh {
     uint64_t worker_cpu_mask[ROCE_CPU_WORDS];
     int worker_cpu_count;
     int worker_claimed_fast_cpu_plus1;
-    uint64_t worker_enq_seq;
+    _Atomic uint64_t worker_enq_seq;
     _Atomic uint64_t worker_done_seq;
     roce_mesh_op_t worker_ops[ROCE_MESH_OP_RING_CAP];
     pthread_t worker_thread;
@@ -4054,9 +4054,12 @@ static void *mesh_relay_main(void *arg) {
                 int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
                 uint64_t now = idle_now_ns();
                 uint64_t cur_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
+                int op_pending =
+                    atomic_load_explicit(&m->worker_enq_seq, memory_order_acquire) >
+                    atomic_load_explicit(&m->worker_done_seq, memory_order_acquire);
                 int spin_busy = atomic_load_explicit(&g_host_busy, memory_order_acquire) > 0;
                 int poll_busy = !spin_busy &&
-                    atomic_load_explicit(&g_host_poll_busy, memory_order_acquire) > 0;
+                    (op_pending || atomic_load_explicit(&g_host_poll_busy, memory_order_acquire) > 0);
                 uint64_t threshold_ns = poll_busy ? ROCE_POLL_BUSY_SPIN_NS : idle_spin_ns;
                 if (cur_epoch != seen_wake_epoch || spin_busy) {
                     seen_wake_epoch = cur_epoch;
@@ -4073,8 +4076,11 @@ static void *mesh_relay_main(void *arg) {
                         atomic_fetch_add_explicit(&g_parked_count, 1, memory_order_seq_cst);
                         uint64_t recheck = atomic_load_explicit(&g_wake_epoch, memory_order_seq_cst);
                         int recheck_spin = atomic_load_explicit(&g_host_busy, memory_order_seq_cst) > 0;
+                        int recheck_pending =
+                            atomic_load_explicit(&m->worker_enq_seq, memory_order_acquire) >
+                            atomic_load_explicit(&m->worker_done_seq, memory_order_acquire);
                         int recheck_poll = !recheck_spin &&
-                            atomic_load_explicit(&g_host_poll_busy, memory_order_seq_cst) > 0;
+                            (recheck_pending || atomic_load_explicit(&g_host_poll_busy, memory_order_seq_cst) > 0);
                         int has_rx = 0;
                         for (int s = 0; s < 2; s++) {
                             uint32_t slot = (uint32_t)((rx_seq[s] - 1u) & (ROCE_MESH_RELAY_SLOTS - 1u));
@@ -5177,9 +5183,11 @@ static void *mesh_worker_main(void *arg) {
             int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
             uint64_t now = idle_now_ns();
             uint64_t cur_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
+            int op_pending =
+                atomic_load_explicit(&m->worker_enq_seq, memory_order_acquire) >= next_seq;
             int spin_busy = atomic_load_explicit(&g_host_busy, memory_order_acquire) > 0;
             int poll_busy = !spin_busy &&
-                atomic_load_explicit(&g_host_poll_busy, memory_order_acquire) > 0;
+                (op_pending || atomic_load_explicit(&g_host_poll_busy, memory_order_acquire) > 0);
             uint64_t threshold_ns = poll_busy ? ROCE_POLL_BUSY_SPIN_NS : idle_spin_ns;
             if (cur_epoch != seen_wake_epoch || spin_busy) {
                 seen_wake_epoch = cur_epoch;
@@ -5192,8 +5200,10 @@ static void *mesh_worker_main(void *arg) {
                     atomic_fetch_add_explicit(&g_parked_count, 1, memory_order_seq_cst);
                     uint64_t recheck = atomic_load_explicit(&g_wake_epoch, memory_order_seq_cst);
                     int recheck_spin = atomic_load_explicit(&g_host_busy, memory_order_seq_cst) > 0;
+                    int recheck_pending =
+                        atomic_load_explicit(&m->worker_enq_seq, memory_order_acquire) >= next_seq;
                     int recheck_poll = !recheck_spin &&
-                        atomic_load_explicit(&g_host_poll_busy, memory_order_seq_cst) > 0;
+                        (recheck_pending || atomic_load_explicit(&g_host_poll_busy, memory_order_seq_cst) > 0);
                     if (recheck != seen_wake_epoch || recheck_spin ||
                         atomic_load_explicit(db, memory_order_acquire) >= next_seq ||
                         !atomic_load_explicit(&m->worker_running, memory_order_acquire)) {
@@ -5243,7 +5253,7 @@ int roce_mesh_worker_start(roce_mesh_t *m, size_t ctrl_off, int timeout_ms) {
     if (atomic_load_explicit(&m->worker_running, memory_order_acquire)) return 0;
     m->worker_ctrl_off = ctrl_off;
     m->worker_timeout_ms = timeout_ms > 0 ? timeout_ms : 10000;
-    m->worker_enq_seq = 0u;
+    atomic_store_explicit(&m->worker_enq_seq, 0u, memory_order_release);
     atomic_store_explicit(&m->worker_done_seq, 0u, memory_order_release);
     memset((uint8_t *)m->slab_ptr + ctrl_off, 0, roce_mesh_worker_ctrl_bytes());
     const char *cpu_env = getenv("SPARKNET_ROCE_MESH_WORKER_CPU");
@@ -5303,7 +5313,7 @@ int roce_mesh_worker_enqueue(
         return -1;
     }
     /* Wait briefly if ring is full (16 deep; normally never blocks). */
-    uint64_t next_seq = m->worker_enq_seq + 1u;
+    uint64_t next_seq = atomic_load_explicit(&m->worker_enq_seq, memory_order_relaxed) + 1u;
     uint64_t deadline = idle_now_ns() + (uint64_t)m->worker_timeout_ms * 1000000ull;
     while (next_seq - atomic_load_explicit(&m->worker_done_seq, memory_order_acquire) >
            ROCE_MESH_OP_RING_CAP) {
@@ -5321,7 +5331,7 @@ int roce_mesh_worker_enqueue(
     op->seq = next_seq;
     for (int i = 0; i < n_segs; i++) op->segs[i] = segs[i];
     atomic_thread_fence(memory_order_release);
-    m->worker_enq_seq = next_seq;
+    atomic_store_explicit(&m->worker_enq_seq, next_seq, memory_order_release);
     *out_slot = slot;
     *out_seq = next_seq;
     roce_wake_all();
