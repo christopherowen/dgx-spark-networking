@@ -3630,9 +3630,12 @@ int roce_mesh_post_direct_write(
         roce_mesh_hca_t *hca = &m->hca[m->dir_hca[dir][0]];
         _Atomic uint64_t *credit_ptr =
             (_Atomic uint64_t *)(m->aux_buf + m->relay_credit_off + (size_t)dir * 64u);
+        size_t chunk_sz = (data_bytes > 32768u && data_bytes < 512u * 1024u)
+            ? 32768u
+            : (size_t)ROCE_MESH_RELAY_CHUNK;
         size_t n_chunks = (data_bytes == 0u)
             ? 1u
-            : ((data_bytes + ROCE_MESH_RELAY_CHUNK - 1u) / ROCE_MESH_RELAY_CHUNK);
+            : ((data_bytes + chunk_sz - 1u) / chunk_sz);
 
         for (size_t ci = 0; ci < n_chunks; ci++) {
             uint64_t start_ns = 0u;
@@ -3656,9 +3659,9 @@ int roce_mesh_post_direct_write(
             }
             uint64_t rseq = ++m->relay_tx_seq[dir];
             uint32_t rslot = (uint32_t)((rseq - 1u) & (ROCE_MESH_RELAY_SLOTS - 1u));
-            size_t off = ci * ROCE_MESH_RELAY_CHUNK;
+            size_t off = ci * chunk_sz;
             size_t cbytes = (data_bytes > off) ? (data_bytes - off) : 0u;
-            if (cbytes > ROCE_MESH_RELAY_CHUNK) cbytes = ROCE_MESH_RELAY_CHUNK;
+            if (cbytes > chunk_sz) cbytes = chunk_sz;
             int is_last = (ci + 1u == n_chunks);
 
             roce_mesh_relay_desc_t desc;
