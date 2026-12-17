@@ -54,6 +54,7 @@ class _CudaArrayView:
 _BOUND = False
 _LIBCUDA: ctypes.CDLL | None = None
 _LIBCUDART: ctypes.CDLL | None = None
+_LIBC: ctypes.CDLL | None = None
 
 
 def _bind_mesh_symbols(lib: ctypes.CDLL) -> None:
@@ -176,8 +177,40 @@ def _load_cuda_libs() -> tuple[ctypes.CDLL, ctypes.CDLL]:
         ]
         libcudart.cudaFreeHost.restype = ctypes.c_int
         libcudart.cudaFreeHost.argtypes = [ctypes.c_void_p]
+        libcudart.cudaHostRegister.restype = ctypes.c_int
+        libcudart.cudaHostRegister.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint,
+        ]
+        libcudart.cudaHostUnregister.restype = ctypes.c_int
+        libcudart.cudaHostUnregister.argtypes = [ctypes.c_void_p]
         _LIBCUDART = libcudart
     return _LIBCUDA, _LIBCUDART
+
+
+def _load_libc() -> ctypes.CDLL | None:
+    global _LIBC
+    if _LIBC is None:
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.mmap.restype = ctypes.c_void_p
+            libc.mmap.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_long,
+            ]
+            libc.munmap.restype = ctypes.c_int
+            libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            libc.memset.restype = ctypes.c_void_p
+            libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+            _LIBC = libc
+        except OSError:
+            return None
+    return _LIBC
 
 
 class DirectMesh:
@@ -204,7 +237,7 @@ class DirectMesh:
 
         self.device = device or torch.device("cuda", torch.cuda.current_device())
         ctrl_bytes = int(self._lib.roce_mesh_worker_ctrl_bytes())
-        total_bytes = ((int(slab_bytes) + ctrl_bytes + 4095) // 4096) * 4096
+        total_bytes = ((int(slab_bytes) + ctrl_bytes + 65535) // 65536) * 65536
         self.usable_bytes = total_bytes - ctrl_bytes
         self.slab_bytes = total_bytes
         self._ctrl_off = self.usable_bytes
@@ -212,6 +245,8 @@ class DirectMesh:
         self._mesh = None
         self._host_ptr = ctypes.c_void_p(0)
         self._dev_ptr = ctypes.c_uint64(0)
+        self._mmap_bytes = 0
+        self._libc = _load_libc()
 
         # Resolve fabric configuration identically to RoceAllReduce.
         topo = os.environ.get("SPARKNET_ROCE_TOPOLOGY", "").strip().lower()
@@ -246,20 +281,48 @@ class DirectMesh:
         self.ring4 = bool(ring4)
         self.n_stripes = n_stripes
 
-        # Allocate GPU-visible mapped UMA slab (cudaHostAllocMapped = 2).
+        # Allocate GPU-visible mapped UMA slab. Prefer anonymous mmap +
+        # cudaHostRegister(cudaHostRegisterMapped): on coherent UMA platforms
+        # (GB10 NVLink-C2C), cudaHostAllocMapped bypasses GPU L2 cache (2-3.5x
+        # slower compute reads), whereas mmap + cudaHostRegister preserves full
+        # GPU L2 caching while remaining hardware-coherent with ConnectX-7 RDMA.
         with torch.cuda.device(self.device):
-            rc = self._libcudart.cudaHostAlloc(
-                ctypes.byref(self._host_ptr),
-                ctypes.c_size_t(total_bytes),
-                ctypes.c_uint(2),
-            )
-            if rc != 0:
-                raise RuntimeError(f"cudaHostAlloc({total_bytes} B) failed: {rc}")
+            registered = False
+            if self._libc is not None:
+                # PROT_READ | PROT_WRITE = 3, MAP_PRIVATE | MAP_ANONYMOUS = 0x22
+                addr = self._libc.mmap(None, total_bytes, 3, 0x22, -1, 0)
+                if addr and addr != ctypes.c_void_p(-1).value:
+                    self._libc.memset(ctypes.c_void_p(addr), 0, total_bytes)
+                    rc = self._libcudart.cudaHostRegister(
+                        ctypes.c_void_p(addr),
+                        ctypes.c_size_t(total_bytes),
+                        ctypes.c_uint(2),
+                    )
+                    if rc == 0:
+                        self._host_ptr = ctypes.c_void_p(addr)
+                        self._mmap_bytes = total_bytes
+                        registered = True
+                    else:
+                        self._libc.munmap(ctypes.c_void_p(addr), total_bytes)
+            if not registered:
+                rc = self._libcudart.cudaHostAlloc(
+                    ctypes.byref(self._host_ptr),
+                    ctypes.c_size_t(total_bytes),
+                    ctypes.c_uint(2),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"cudaHostAlloc({total_bytes} B) failed: {rc}")
             rc = self._libcudart.cudaHostGetDevicePointer(
                 ctypes.byref(self._dev_ptr), self._host_ptr, ctypes.c_uint(0)
             )
             if rc != 0:
-                self._libcudart.cudaFreeHost(self._host_ptr)
+                if self._mmap_bytes:
+                    self._libcudart.cudaHostUnregister(self._host_ptr)
+                    assert self._libc is not None
+                    self._libc.munmap(self._host_ptr, self._mmap_bytes)
+                    self._mmap_bytes = 0
+                else:
+                    self._libcudart.cudaFreeHost(self._host_ptr)
                 self._host_ptr = ctypes.c_void_p(0)
                 raise RuntimeError(f"cudaHostGetDevicePointer failed: {rc}")
             self.slab_tensor = torch.as_tensor(
@@ -347,6 +410,7 @@ class DirectMesh:
         self._ag_cursor = 0
         self._ex_base = self._ag_end
         self._ex_bytes = self.usable_bytes - self._ex_base
+        self._ex_parity = 0
         self._closed = False
 
     def view(
@@ -623,7 +687,8 @@ class DirectMesh:
             )
         per_rank_elems = total_elems // self.world_size
         elem_size = src_c.element_size()
-        max_chunk_bytes = (self._ex_bytes // (2 * self.world_size)) & ~4095
+        half_bytes = (self._ex_bytes // 2) & ~4095
+        max_chunk_bytes = (half_bytes // (2 * self.world_size)) & ~4095
         max_chunk_elems = max(1, max_chunk_bytes // elem_size)
         send_2d = src_c.reshape(self.world_size, per_rank_elems)
         dst_is_contig = dst.is_contiguous()
@@ -634,8 +699,10 @@ class DirectMesh:
         while off < per_rank_elems:
             c = min(max_chunk_elems, per_rank_elems - off)
             cbytes = c * elem_size
-            s_off = self._ex_base
-            r_off = self._ex_base + ((self.world_size * cbytes + 4095) & ~4095)
+            slot_base = self._ex_base + self._ex_parity * half_bytes
+            self._ex_parity ^= 1
+            s_off = slot_base
+            r_off = slot_base + ((self.world_size * cbytes + 4095) & ~4095)
             s_view = self.view(s_off, (self.world_size, c), src_c.dtype)
             r_view = self.view(r_off, (self.world_size, c), src_c.dtype)
             with torch.cuda.stream(st):
@@ -771,15 +838,19 @@ class DirectMesh:
                         if copy_self or p != self.rank:
                             recv[p].copy_(recv_buf[p], non_blocking=True)
             return
-        # Chunked path for arbitrary device tensors.
-        max_peer = (self._ex_bytes // (2 * self.world_size)) & ~4095
+        # Chunked path for arbitrary device tensors; ping-pong halves so a peer
+        # cannot overwrite the previous chunk's receive buffer mid-copy.
+        half_bytes = (self._ex_bytes // 2) & ~4095
+        max_peer = (half_bytes // (2 * self.world_size)) & ~4095
         if max_peer < 4096:
             raise ValueError("DirectMesh exchange arena too small")
         off = 0
         while off < peer_bytes:
             cbytes = min(max_peer, peer_bytes - off)
-            s_slab_off = self._ex_base
-            r_slab_off = self._ex_base + ((self.world_size * cbytes + 4095) & ~4095)
+            slot_base = self._ex_base + self._ex_parity * half_bytes
+            self._ex_parity ^= 1
+            s_slab_off = slot_base
+            r_slab_off = slot_base + ((self.world_size * cbytes + 4095) & ~4095)
             s_view = self.view(s_slab_off, (self.world_size, cbytes), torch.uint8)
             r_view = self.view(r_slab_off, (self.world_size, cbytes), torch.uint8)
             with torch.cuda.stream(st):
@@ -857,7 +928,13 @@ class DirectMesh:
             self._lib.roce_mesh_destroy(self._mesh)
             self._mesh = None
         if self._host_ptr and self._host_ptr.value:
-            self._libcudart.cudaFreeHost(self._host_ptr)
+            if getattr(self, "_mmap_bytes", 0):
+                self._libcudart.cudaHostUnregister(self._host_ptr)
+                if self._libc is not None:
+                    self._libc.munmap(self._host_ptr, self._mmap_bytes)
+                self._mmap_bytes = 0
+            else:
+                self._libcudart.cudaFreeHost(self._host_ptr)
             self._host_ptr = ctypes.c_void_p(0)
 
     def __del__(self) -> None:

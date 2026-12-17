@@ -18,7 +18,7 @@ runtime is constructed.
 
 from sparknet.native import c_sources, include_dir
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 # Bumped when the runtime surface used by integrations changes incompatibly.
 API_VERSION = 3
