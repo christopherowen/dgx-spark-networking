@@ -313,6 +313,37 @@ public:
         return mesh_ ? roce_mesh_try_poll_ctrl_recv(mesh_, expected_seq, data_out, len_out) : -1;
     }
 
+    bool exchange_alltoall(size_t send_off, size_t recv_off,
+                           size_t peer_bytes, size_t peer_stride,
+                           size_t flag_off, uint64_t seq, int timeout_ms) noexcept {
+        return mesh_ != nullptr &&
+               roce_mesh_exchange_alltoall(mesh_, send_off, recv_off, peer_bytes,
+                                           peer_stride, flag_off, seq, timeout_ms) == 0;
+    }
+
+    bool allgather_ring(const roce_mesh_seg_t *segs, int n_segs,
+                        size_t flag_off, uint64_t seq, int timeout_ms) noexcept {
+        return mesh_ != nullptr &&
+               roce_mesh_allgather_ring(mesh_, segs, n_segs, flag_off, seq, timeout_ms) == 0;
+    }
+
+    bool worker_start(size_t ctrl_off, int timeout_ms) noexcept {
+        return mesh_ != nullptr && roce_mesh_worker_start(mesh_, ctrl_off, timeout_ms) == 0;
+    }
+    void worker_stop() noexcept {
+        if (mesh_) roce_mesh_worker_stop(mesh_);
+    }
+    bool worker_active() const noexcept {
+        return mesh_ != nullptr && roce_mesh_worker_active(mesh_) != 0;
+    }
+    bool worker_enqueue(roce_mesh_op_kind_t op_kind,
+                        const roce_mesh_seg_t *segs, int n_segs,
+                        uint32_t &out_slot, uint64_t &out_seq) noexcept {
+        return mesh_ != nullptr &&
+               roce_mesh_worker_enqueue(mesh_, static_cast<int>(op_kind),
+                                        segs, n_segs, &out_slot, &out_seq) == 0;
+    }
+
     bool is_ring4() const noexcept { return mesh_ != nullptr && roce_mesh_is_ring4(mesh_) != 0; }
     bool failed() const noexcept { return mesh_ != nullptr && roce_mesh_failed(mesh_) != 0; }
     std::string error() const {

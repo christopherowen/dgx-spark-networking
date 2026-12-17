@@ -45,6 +45,10 @@ from ._proxy import (
     set_host_wake,
     wake_all as wake_proxies,
 )
+from .mesh import (
+    ROCE_MESH_MAX_SEGS,
+    DirectMesh,
+)
 from .p2p import (
     DEFAULT_P2P_PACK_BYTES,
     DEFAULT_P2P_SLOT_BYTES,
@@ -91,9 +95,11 @@ __all__ = [
     "DEFAULT_P2P_PACK_BYTES",
     "DEFAULT_P2P_SLOT_BYTES",
     "DEFAULT_P2P_TIMEOUT_MS",
+    "DirectMesh",
     "HostBusyCallbacks",
     "KernelResolutionFrozenError",
     "P2P",
+    "ROCE_MESH_MAX_SEGS",
     "SUPPORTED_DTYPES",
     "SUPPORTED_WORLD_SIZES",
     "TOPOLOGIES",

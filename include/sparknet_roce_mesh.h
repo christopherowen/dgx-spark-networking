@@ -16,13 +16,29 @@ extern "C" {
  * switchless tp4-ring (ring4=1), switched K4 direct mode (ring4=0), and an
  * RDMA control broadcast channel (rank 0 -> 1..3).
  */
-#define SPARKNET_ROCE_MESH_ABI_VERSION 1
+#define SPARKNET_ROCE_MESH_ABI_VERSION 2
 #define SPARKNET_ROCE_MESH_WORLD 4
+#define SPARKNET_ROCE_MESH_MAX_WORLD 8
 #define SPARKNET_ROCE_MESH_RELAY_SLOTS 64
 #define SPARKNET_ROCE_MESH_RELAY_CHUNK (256u * 1024u)
 #define SPARKNET_ROCE_MESH_CTRL_SLOTS 64
 #define SPARKNET_ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define SPARKNET_ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
+#define SPARKNET_ROCE_MESH_MAX_SEGS 4
+#define SPARKNET_ROCE_MESH_OP_RING_CAP 16
+
+typedef struct sparknet_roce_mesh_seg_s {
+    uint64_t send_off;
+    uint64_t recv_off;
+    uint64_t nbytes;
+    uint64_t stride;
+} roce_mesh_seg_t;
+
+typedef enum sparknet_roce_mesh_op_kind_e {
+    ROCE_MESH_OP_NONE = 0,
+    ROCE_MESH_OP_ALLTOALL = 1,
+    ROCE_MESH_OP_ALLGATHER_RING = 2,
+} roce_mesh_op_kind_t;
 
 typedef enum sparknet_roce_mesh_stat_e {
     SPARKNET_ROCE_MESH_STAT_DIRECT_WRITES_POSTED = 0,
@@ -143,6 +159,58 @@ int roce_mesh_is_ring4(const roce_mesh_t *m);
 int roce_mesh_failed(const roce_mesh_t *m);
 const char *roce_mesh_error(const roce_mesh_t *m);
 uint64_t roce_mesh_stat(const roce_mesh_t *m, int which);
+
+/* Synchronous Zero-SM Direct-MR large collectives on the registered slab.
+ *
+ * roce_mesh_exchange_alltoall: exchanges send[peer] (send_off + peer * peer_stride,
+ *   peer_bytes) -> peer's recv[my_rank] (recv_off + my_rank * peer_stride) across
+ *   all peers != rank using interleaved dual-rail 1-hop direct + 2-hop pipelined
+ *   relay (ring4=1) or 1-hop direct dual-rail (ring4=0).
+ * roce_mesh_allgather_ring: gathers n_segs (1..SPARKNET_ROCE_MESH_MAX_SEGS)
+ *   rank-owned segments at seg[i].send_off + rank * seg[i].stride into all ranks'
+ *   seg[i].recv_off + p * seg[i].stride using a 3-hop 4-lane bidirectional ring
+ *   (ring4=1, zero relay hops, 1.5 * nbytes/port) or 1-hop dual-rail (ring4=0).
+ * flag_off must point to >= 1024 bytes of reserved scratch inside slab_ptr.
+ * Returns 0 on success, -1 on error (timeout or verb failure).
+ */
+int roce_mesh_exchange_alltoall(
+    roce_mesh_t *m,
+    size_t send_off,
+    size_t recv_off,
+    size_t peer_bytes,
+    size_t peer_stride,
+    size_t flag_off,
+    uint64_t seq,
+    int timeout_ms
+);
+
+int roce_mesh_allgather_ring(
+    roce_mesh_t *m,
+    const roce_mesh_seg_t *segs,
+    int n_segs,
+    size_t flag_off,
+    uint64_t seq,
+    int timeout_ms
+);
+
+/* Asynchronous GPU-stream-synchronized collective worker (Zero-SM).
+ * Uses cuStreamWriteValue64 on doorbell[slot] and cuStreamWaitValue64 on
+ * done[slot] inside a caller-reserved control region of the registered slab.
+ */
+size_t roce_mesh_worker_ctrl_bytes(void);
+size_t roce_mesh_worker_doorbell_off(size_t ctrl_off, uint32_t slot);
+size_t roce_mesh_worker_done_off(size_t ctrl_off, uint32_t slot);
+int roce_mesh_worker_start(roce_mesh_t *m, size_t ctrl_off, int timeout_ms);
+void roce_mesh_worker_stop(roce_mesh_t *m);
+int roce_mesh_worker_active(const roce_mesh_t *m);
+int roce_mesh_worker_enqueue(
+    roce_mesh_t *m,
+    int op_kind,
+    const roce_mesh_seg_t *segs,
+    int n_segs,
+    uint32_t *out_slot,
+    uint64_t *out_seq
+);
 
 #ifdef __cplusplus
 }

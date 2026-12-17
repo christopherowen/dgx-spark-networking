@@ -25,13 +25,15 @@ int roce_mesh_failed(const roce_mesh_t *) { return 0; }
 
 static void test_version_macros() {
     static_assert(SPARKNET_VERSION_MAJOR == 0, "major version");
-    static_assert(SPARKNET_VERSION_MINOR == 8, "minor version");
+    static_assert(SPARKNET_VERSION_MINOR == 9, "minor version");
     static_assert(SPARKNET_VERSION_PATCH == 0, "patch version");
-    static_assert(SPARKNET_VERSION_AT_LEAST(0, 7, 1), "version at least 0.7.1");
     static_assert(SPARKNET_VERSION_AT_LEAST(0, 8, 0), "version at least 0.8.0");
-    static_assert(!SPARKNET_VERSION_AT_LEAST(0, 9, 0), "not yet 0.9.0");
-    assert(std::strcmp(sparknet::version_string(), "0.8.0") == 0);
-    assert(sparknet::version_number() == 800);
+    static_assert(SPARKNET_VERSION_AT_LEAST(0, 9, 0), "version at least 0.9.0");
+    static_assert(!SPARKNET_VERSION_AT_LEAST(0, 10, 0), "not yet 0.10.0");
+    static_assert(SPARKNET_ROCE_MESH_ABI_VERSION == 2, "roce mesh abi v2");
+    static_assert(SPARKNET_ROCE_MESH_MAX_WORLD == 8, "roce mesh max world 8");
+    assert(std::strcmp(sparknet::version_string(), "0.9.0") == 0);
+    assert(sparknet::version_number() == 900);
 }
 
 static void test_cidr_and_topology() {
