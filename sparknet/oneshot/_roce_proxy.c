@@ -4967,6 +4967,70 @@ int roce_mesh_exchange_alltoall(
     return 0;
 }
 
+#define ROCE_MESH_AG_WAVE_BYTES (2u * 1024u * 1024u)
+#define ROCE_MESH_PREFILL_SPIN_NS (150ull * 1000000ull)
+
+static inline int mesh_post_ag_ring_dir_wave(
+    roce_mesh_t *m,
+    int dir,
+    int peer,
+    int n_rails,
+    const roce_mesh_seg_t *segs,
+    int n_segs,
+    int step,
+    size_t w_idx,
+    size_t wave_bytes,
+    size_t step_flag_base,
+    uint64_t fval
+) {
+    int src = (dir == 0) ? ((m->rank - step + 4) & 3) : ((m->rank + step) & 3);
+    size_t f_off0 = step_flag_base + (dir == 0 ? 0u : 16u);
+    size_t f_off1 = step_flag_base + (dir == 0 ? 8u : 24u);
+    for (int si = 0; si < n_segs; si++) {
+        int is_last = (si == n_segs - 1);
+        size_t nb = (size_t)segs[si].nbytes;
+        size_t st = (size_t)segs[si].stride;
+        size_t h0 = mesh_align64(nb / 2u);
+        if (h0 > nb) h0 = nb;
+        size_t h1 = nb - h0;
+        size_t half_off = (dir == 0) ? 0u : h0;
+        size_t half_len = (dir == 0) ? h0 : h1;
+        size_t w_off = (wave_bytes > 0u) ? (w_idx * wave_bytes) : 0u;
+        if (w_off > half_len) w_off = half_len;
+        size_t w_len = half_len - w_off;
+        if (wave_bytes > 0u && w_len > wave_bytes) w_len = wave_bytes;
+
+        size_t base_lo = (size_t)(step == 0 ? segs[si].send_off : segs[si].recv_off) +
+                         (size_t)src * st + half_off + w_off;
+        size_t base_ro = (size_t)segs[si].recv_off +
+                         (size_t)src * st + half_off + w_off;
+
+        if (n_rails == 2) {
+            size_t q0 = (w_len >= 128u) ? mesh_align64(w_len / 2u) : w_len;
+            if (q0 > w_len) q0 = w_len;
+            size_t q1 = w_len - q0;
+            if (mesh_post_direct_raw(m, peer, 0u, base_lo, base_ro, q0,
+                                     is_last, f_off0, fval, is_last, fval) != 0) return -1;
+            if (mesh_post_direct_raw(m, peer, 1u, base_lo + q0, base_ro + q0, q1,
+                                     is_last, f_off1, fval, is_last, fval) != 0) return -1;
+        } else {
+            if (mesh_post_direct_raw(m, peer, 0u, base_lo, base_ro, w_len,
+                                     is_last, f_off0, fval, is_last, fval) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static inline int mesh_flags_ge(roce_mesh_t *m, size_t f0, size_t f1, int n_rails, uint64_t fval) {
+    _Atomic uint64_t *p0 = (_Atomic uint64_t *)((uint8_t *)m->slab_ptr + f0);
+    if (atomic_load_explicit(p0, memory_order_acquire) < fval) return 0;
+    if (n_rails == 2) {
+        _Atomic uint64_t *p1 = (_Atomic uint64_t *)((uint8_t *)m->slab_ptr + f1);
+        if (atomic_load_explicit(p1, memory_order_acquire) < fval) return 0;
+    }
+    return 1;
+}
+
 int roce_mesh_allgather_ring(
     roce_mesh_t *m,
     const roce_mesh_seg_t *segs,
@@ -4993,58 +5057,117 @@ int roce_mesh_allgather_ring(
     int n_rails = (m->n_stripes >= 2) ? 2 : 1;
 
     if (m->ring4 == 1) {
-        /* 3-hop bidirectional 4-lane ring AllGather (zero relay hops, 1.5x wire bytes/port). */
-        int cw = m->dir_peer[0];
-        int ccw = m->dir_peer[1];
-        for (int step = 0; step < 3; step++) {
-            int src_cw = (m->rank - step + 4) & 3;
-            int src_ccw = (m->rank + step) & 3;
-            size_t step_flag_base = flag_off + (size_t)step * 64u;
-            for (int si = 0; si < n_segs; si++) {
-                int is_last = (si == n_segs - 1);
-                size_t nb = (size_t)segs[si].nbytes;
-                size_t st = (size_t)segs[si].stride;
-                size_t h0 = mesh_align64(nb / 2u);
-                if (h0 > nb) h0 = nb;
-                size_t h1 = nb - h0;
-                size_t base_lo_cw = (size_t)(step == 0 ? segs[si].send_off : segs[si].recv_off) + (size_t)src_cw * st;
-                size_t base_ro_cw = (size_t)segs[si].recv_off + (size_t)src_cw * st;
-                size_t base_lo_ccw = (size_t)(step == 0 ? segs[si].send_off : segs[si].recv_off) + (size_t)src_ccw * st;
-                size_t base_ro_ccw = (size_t)segs[si].recv_off + (size_t)src_ccw * st;
+        /* Wave-pipelined 3-hop bidirectional 4-lane ring AllGather with
+         * independent CW/CCW rail advancement (zero cross-rail bubbles,
+         * 1.5x wire bytes/port, zero GPU SMs).
+         */
+        int peers[2] = {m->dir_peer[0], m->dir_peer[1]};
+        size_t max_half = 0u;
+        for (int si = 0; si < n_segs; si++) {
+            size_t nb = (size_t)segs[si].nbytes;
+            size_t h0 = mesh_align64(nb / 2u);
+            if (h0 > nb) h0 = nb;
+            size_t h1 = nb - h0;
+            size_t hm = (h0 > h1) ? h0 : h1;
+            if (hm > max_half) max_half = hm;
+        }
+        size_t wave_bytes = ROCE_MESH_AG_WAVE_BYTES;
+        size_t n_waves = 1u;
+        if (wave_bytes > 0u && max_half > wave_bytes) {
+            n_waves = (max_half + wave_bytes - 1u) / wave_bytes;
+            if (n_waves > 64u) {
+                wave_bytes = mesh_align64((max_half + 63u) / 64u);
+                n_waves = (max_half + wave_bytes - 1u) / wave_bytes;
+            }
+        } else {
+            wave_bytes = 0u;
+        }
 
-                if (n_rails == 2) {
-                    size_t q0 = (h0 >= 128u) ? mesh_align64(h0 / 2u) : h0;
-                    if (q0 > h0) q0 = h0;
-                    size_t q1 = h0 - q0;
-                    size_t q2 = (h1 >= 128u) ? mesh_align64(h1 / 2u) : h1;
-                    if (q2 > h1) q2 = h1;
-                    size_t q3 = h1 - q2;
-                    if (mesh_post_direct_raw(m, cw, 0u, base_lo_cw, base_ro_cw, q0,
-                                             is_last, step_flag_base + 0u, seq, is_last, seq) != 0) return -1;
-                    if (mesh_post_direct_raw(m, cw, 1u, base_lo_cw + q0, base_ro_cw + q0, q1,
-                                             is_last, step_flag_base + 8u, seq, is_last, seq) != 0) return -1;
-                    if (mesh_post_direct_raw(m, ccw, 0u, base_lo_ccw + h0, base_ro_ccw + h0, q2,
-                                             is_last, step_flag_base + 16u, seq, is_last, seq) != 0) return -1;
-                    if (mesh_post_direct_raw(m, ccw, 1u, base_lo_ccw + h0 + q2, base_ro_ccw + h0 + q2, q3,
-                                             is_last, step_flag_base + 24u, seq, is_last, seq) != 0) return -1;
-                } else {
-                    if (mesh_post_direct_raw(m, cw, 0u, base_lo_cw, base_ro_cw, h0,
-                                             is_last, step_flag_base + 0u, seq, is_last, seq) != 0) return -1;
-                    if (mesh_post_direct_raw(m, ccw, 0u, base_lo_ccw + h0, base_ro_ccw + h0, h1,
-                                             is_last, step_flag_base + 16u, seq, is_last, seq) != 0) return -1;
+        uint8_t step_posted[2][64];
+        memset(step_posted, 0, sizeof(step_posted));
+        size_t done_waves[2] = {0u, 0u};
+        int cq_posted[2][2] = {{0, 0}, {0, 0}};
+        int cq_drained[2][2] = {{0, 0}, {0, 0}};
+        uint64_t deadline = (timeout_ms > 0)
+            ? (idle_now_ns() + (uint64_t)timeout_ms * 1000000ull)
+            : 0u;
+        uint32_t spins = 0u;
+
+        while (done_waves[0] < n_waves || done_waves[1] < n_waves) {
+            int progressed = 0;
+            for (int dir = 0; dir < 2; dir++) {
+                /* Drain send CQs non-blocking so SQ never stalls across waves. */
+                for (int r = 0; r < n_rails; r++) {
+                    if (cq_drained[dir][r] < cq_posted[dir][r]) {
+                        uint64_t ids[16];
+                        int got = roce_mesh_poll_direct_send_cq(m, peers[dir], (uint32_t)r, ids, 16);
+                        if (got < 0) return -1;
+                        if (got > 0) {
+                            cq_drained[dir][r] += got;
+                            progressed = 1;
+                        }
+                    }
+                }
+                /* Advance completed waves for this direction independently. */
+                while (done_waves[dir] < n_waves) {
+                    size_t w = done_waves[dir];
+                    if (step_posted[dir][w] < 3u) break;
+                    uint64_t fval = (seq << 16) | (uint64_t)(w + 1u);
+                    size_t fb = flag_off + ((w & 3u) * 3u + 2u) * 64u;
+                    size_t f0 = fb + (dir == 0 ? 0u : 16u);
+                    size_t f1 = fb + (dir == 0 ? 8u : 24u);
+                    if (!mesh_flags_ge(m, f0, f1, n_rails, fval)) break;
+                    done_waves[dir]++;
+                    progressed = 1;
+                }
+                /* Post ready steps for up to 4 in-flight waves on this direction. */
+                size_t win_end = done_waves[dir] + 4u;
+                if (win_end > n_waves) win_end = n_waves;
+                for (size_t w = done_waves[dir]; w < win_end; w++) {
+                    uint8_t s = step_posted[dir][w];
+                    if (s >= 3u) continue;
+                    /* Keep SQ headroom comfortable. */
+                    if ((cq_posted[dir][0] - cq_drained[dir][0]) * (n_segs + 1) >= (ROCE_MESH_SEND_DEPTH / 2)) {
+                        break;
+                    }
+                    uint64_t fval = (seq << 16) | (uint64_t)(w + 1u);
+                    if (s > 0u) {
+                        size_t prev_fb = flag_off + ((w & 3u) * 3u + (size_t)(s - 1u)) * 64u;
+                        size_t pf0 = prev_fb + (dir == 0 ? 0u : 16u);
+                        size_t pf1 = prev_fb + (dir == 0 ? 8u : 24u);
+                        if (!mesh_flags_ge(m, pf0, pf1, n_rails, fval)) continue;
+                    }
+                    size_t fb = flag_off + ((w & 3u) * 3u + (size_t)s) * 64u;
+                    if (mesh_post_ag_ring_dir_wave(
+                            m, dir, peers[dir], n_rails, segs, n_segs,
+                            (int)s, w, wave_bytes, fb, fval) != 0) {
+                        return -1;
+                    }
+                    step_posted[dir][w] = (uint8_t)(s + 1u);
+                    for (int r = 0; r < n_rails; r++) cq_posted[dir][r]++;
+                    progressed = 1;
                 }
             }
-            size_t wait_offs[4];
-            int n_wait = 0;
-            wait_offs[n_wait++] = step_flag_base + 0u;
-            if (n_rails == 2) wait_offs[n_wait++] = step_flag_base + 8u;
-            wait_offs[n_wait++] = step_flag_base + 16u;
-            if (n_rails == 2) wait_offs[n_wait++] = step_flag_base + 24u;
-            if (mesh_wait_flags_eq(m, wait_offs, n_wait, seq, timeout_ms) != 0) return -1;
+            if (!progressed && (++spins & 4095u) == 0u) {
+                if (atomic_load_explicit(&m->failed, memory_order_acquire)) return -1;
+                if (deadline && idle_now_ns() > deadline) {
+                    snprintf(m->err, sizeof(m->err),
+                             "roce_mesh_allgather_ring timeout seq=%llu done=%zu/%zu cw=%zu ccw=%zu",
+                             (unsigned long long)seq, done_waves[0], done_waves[1], n_waves, n_waves);
+                    atomic_store_explicit(&m->failed, 1, memory_order_release);
+                    return -1;
+                }
+            }
         }
-        for (int r = 0; r < n_rails; r++) {
-            if (mesh_drain_direct_cq_exact(m, cw, (uint32_t)r, 3, timeout_ms) != 0) return -1;
-            if (mesh_drain_direct_cq_exact(m, ccw, (uint32_t)r, 3, timeout_ms) != 0) return -1;
+        for (int dir = 0; dir < 2; dir++) {
+            for (int r = 0; r < n_rails; r++) {
+                int rem = cq_posted[dir][r] - cq_drained[dir][r];
+                if (rem > 0) {
+                    if (mesh_drain_direct_cq_exact(m, peers[dir], (uint32_t)r, rem, timeout_ms) != 0) {
+                        return -1;
+                    }
+                }
+            }
         }
         return 0;
     }
@@ -5120,6 +5243,22 @@ static int mesh_place_worker_thread(roce_mesh_t *m) {
     return 0;
 }
 
+static void mesh_ensure_worker_affinity(roce_mesh_t *m) {
+#ifdef __linux__
+    if (m->worker_cpu_count <= 0) return;
+    int cpu = sched_getcpu();
+    if (cpu >= 0 && cpu < CPU_SETSIZE && mask_test(m->worker_cpu_mask, cpu)) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (long c = 0; c < CPU_SETSIZE; c++) {
+        if (mask_test(m->worker_cpu_mask, c)) CPU_SET(c, &set);
+    }
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+    (void)m;
+#endif
+}
+
 static void *mesh_worker_main(void *arg) {
     roce_mesh_t *m = (roce_mesh_t *)arg;
     if (mesh_place_worker_thread(m) != 0) {
@@ -5128,6 +5267,7 @@ static void *mesh_worker_main(void *arg) {
     }
     uint64_t next_seq = 1u;
     uint64_t idle_spin_ns = configured_idle_spin_ns();
+    if (ROCE_MESH_PREFILL_SPIN_NS > idle_spin_ns) idle_spin_ns = ROCE_MESH_PREFILL_SPIN_NS;
     uint64_t max_sleep_us = configured_idle_sleep_us();
     init_host_wake_env();
     atomic_uint *parked = (m->worker_parked_slot >= 0) ? &g_parked_words[m->worker_parked_slot] : NULL;
@@ -5186,6 +5326,9 @@ static void *mesh_worker_main(void *arg) {
             continue;
         }
         idle_iters++;
+        if ((idle_iters & 1023u) == 0u) {
+            mesh_ensure_worker_affinity(m);
+        }
         if ((idle_iters & 63u) == 0u) {
             int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
             uint64_t now = idle_now_ns();
