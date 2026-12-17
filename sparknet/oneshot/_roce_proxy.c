@@ -2759,7 +2759,7 @@ void roce_p2p_destroy(roce_p2p_ctx_t *c) {
  * Exposes arbitrary-offset Direct-MR RDMA_WRITE + inline 8-byte flag into a
  * caller-owned GPU-visible slab plus an RDMA control broadcast channel:
  *   - ring4 == 1: 1-hop direct RDMA to CW ((r+1)&3) and CCW ((r+3)&3) on
- *     dedicated per-rail QPs, plus 2-hop cut-through 512 KiB pipelined dual-path
+ *     dedicated per-rail QPs, plus 2-hop cut-through pipelined dual-path
  *     relay to the opposite rank (r^2): rail 0 via CW, rail 1 via CCW.
  *   - ring4 == 0: 1-hop direct RDMA to all 3 peers across up to 2 rails.
  * Every QP has a single owner thread (no locks on the hot path).
@@ -2767,8 +2767,8 @@ void roce_p2p_destroy(roce_p2p_ctx_t *c) {
 
 #define ROCE_MESH_ABI_VERSION 1u
 #define ROCE_MESH_WORLD 4
-#define ROCE_MESH_RELAY_SLOTS 32u
-#define ROCE_MESH_RELAY_CHUNK (128u * 1024u)
+#define ROCE_MESH_RELAY_SLOTS 64u
+#define ROCE_MESH_RELAY_CHUNK (256u * 1024u)
 #define ROCE_MESH_CTRL_SLOTS 64u
 #define ROCE_MESH_CTRL_SLOT_BYTES 4096u
 #define ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
@@ -3475,8 +3475,8 @@ static void *mesh_relay_main(void *arg) {
         /* 3. Reap hop-2 completions and return flow-control credits to hop-1 origin. */
         for (int s = 0; s < 2; s++) {
             if (hop2_sig_pending[s] > 0u) {
-                struct ibv_wc wcs[16];
-                int n = ibv_poll_cq(m->dir_relay_hop2_cq[s], 16, wcs);
+                struct ibv_wc wcs[32];
+                int n = ibv_poll_cq(m->dir_relay_hop2_cq[s], 32, wcs);
                 if (n < 0) {
                     mesh_set_err(m, "ibv_poll_cq(relay_hop2)", errno);
                     atomic_store_explicit(&m->failed, 1, memory_order_release);
@@ -3578,8 +3578,8 @@ void roce_mesh_stop(roce_mesh_t *m) {
 }
 
 static int mesh_drain_hop1_cq(roce_mesh_t *m, int dir) {
-    struct ibv_wc wcs[16];
-    int n = ibv_poll_cq(m->dir_relay_hop1_cq[dir], 16, wcs);
+    struct ibv_wc wcs[32];
+    int n = ibv_poll_cq(m->dir_relay_hop1_cq[dir], 32, wcs);
     if (n < 0) {
         mesh_set_err(m, "ibv_poll_cq(relay_hop1)", errno);
         atomic_store_explicit(&m->failed, 1, memory_order_release);
@@ -3630,9 +3630,12 @@ int roce_mesh_post_direct_write(
         roce_mesh_hca_t *hca = &m->hca[m->dir_hca[dir][0]];
         _Atomic uint64_t *credit_ptr =
             (_Atomic uint64_t *)(m->aux_buf + m->relay_credit_off + (size_t)dir * 64u);
-        size_t chunk_sz = (data_bytes > 32768u && data_bytes < 512u * 1024u)
-            ? 32768u
-            : (size_t)ROCE_MESH_RELAY_CHUNK;
+        size_t chunk_sz = (size_t)ROCE_MESH_RELAY_CHUNK;
+        if (data_bytes > 32768u && data_bytes < 512u * 1024u) {
+            chunk_sz = 32768u;
+        } else if (data_bytes >= 512u * 1024u && data_bytes < 2u * 1024u * 1024u) {
+            chunk_sz = 128u * 1024u;
+        }
         size_t n_chunks = (data_bytes == 0u)
             ? 1u
             : ((data_bytes + chunk_sz - 1u) / chunk_sz);
