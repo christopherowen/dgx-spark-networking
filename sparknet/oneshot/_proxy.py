@@ -17,10 +17,24 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
+from typing import Callable, NamedTuple
+
+from sparknet.native import c_sources, include_dir
 
 _SOURCE = Path(__file__).with_name("_roce_proxy.c")
 _LOCK = threading.Lock()
 _LIB: ctypes.CDLL | None = None
+
+
+class HostBusyCallbacks(NamedTuple):
+    """Low-overhead host-proxy busy-lease functions and C callback pointers."""
+
+    enter: Callable[[], None]
+    exit: Callable[[], None]
+    exit_cb_ptr: ctypes.c_void_p
+    poll_enter: Callable[[], None]
+    poll_exit: Callable[[], None]
+    poll_exit_cb_ptr: ctypes.c_void_p
 
 BLOB_STRUCT_ERR = "roce proxy blob size mismatch"
 
@@ -69,9 +83,17 @@ def _compiler() -> str:
 
 
 def _build() -> Path:
-    """Compile the proxy source into the cache directory keyed by source hash; returns the .so path."""
-    source = _SOURCE.read_bytes()
-    digest = hashlib.sha256(source).hexdigest()[:16]
+    """Compile the proxy sources into the cache directory keyed by content hash; returns the .so path."""
+    inc = include_dir()
+    sources = c_sources()
+    hasher = hashlib.sha256()
+    for path in (*sources, inc / "sparknet_config.h", inc / "sparknet_version.h"):
+        if path.is_file():
+            hasher.update(path.name.encode())
+            hasher.update(b"\0")
+            hasher.update(path.read_bytes())
+            hasher.update(b"\0")
+    digest = hasher.hexdigest()[:16]
     cache = _cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / f"roce_proxy-{digest}.so"
@@ -84,9 +106,10 @@ def _build() -> Path:
         "-std=gnu11",
         "-shared",
         "-fPIC",
+        f"-I{inc}",
         "-o",
         str(tmp),
-        str(_SOURCE),
+        *(str(p) for p in sources),
         "-libverbs",
         "-lpthread",
     ]
@@ -230,6 +253,16 @@ def load() -> ctypes.CDLL:
         return lib
 
 
+def is_loaded() -> bool:
+    """Return True if the native RoCE proxy library is already loaded in this process."""
+    return _LIB is not None
+
+
+def abi_version() -> int:
+    """Return the native RoCE proxy ABI version, building/loading the library if needed."""
+    return int(load().roce_abi_version())
+
+
 def wake_all() -> None:
     """Wake any parked RoCE proxy thread (lock-free fast path when awake)."""
     lib = _LIB
@@ -240,6 +273,104 @@ def wake_all() -> None:
 def set_host_wake(enabled: bool = True) -> None:
     """Enable or disable infinite event-driven futex parking for RoCE proxies."""
     load().roce_set_host_wake(1 if enabled else 0)
+
+
+def get_host_wake() -> bool:
+    """Return whether event-driven host wake parking is enabled (False if proxy not loaded)."""
+    lib = _LIB
+    return bool(lib.roce_get_host_wake()) if lib is not None else False
+
+
+def host_busy_enter() -> None:
+    """Increment the process-wide host-busy refcount (no-op if proxy not loaded)."""
+    lib = _LIB
+    if lib is not None:
+        lib.roce_host_busy_enter()
+
+
+def host_busy_exit() -> None:
+    """Decrement the process-wide host-busy refcount (no-op if proxy not loaded)."""
+    lib = _LIB
+    if lib is not None:
+        lib.roce_host_busy_exit()
+
+
+def host_busy_exit_cb_addr() -> int | None:
+    """Return C function pointer address for ``roce_host_busy_exit_cb`` (for cudaLaunchHostFunc)."""
+    lib = _LIB
+    if lib is None:
+        return None
+    return ctypes.cast(lib.roce_host_busy_exit_cb, ctypes.c_void_p).value
+
+
+def get_host_busy() -> int:
+    """Return current host-busy refcount (0 if proxy not loaded)."""
+    lib = _LIB
+    return int(lib.roce_get_host_busy()) if lib is not None else 0
+
+
+def host_poll_busy_enter() -> None:
+    """Increment the prefill poll-busy refcount (no-op if proxy not loaded)."""
+    lib = _LIB
+    if lib is not None:
+        lib.roce_host_poll_busy_enter()
+
+
+def host_poll_busy_exit() -> None:
+    """Decrement the prefill poll-busy refcount (no-op if proxy not loaded)."""
+    lib = _LIB
+    if lib is not None:
+        lib.roce_host_poll_busy_exit()
+
+
+def host_poll_busy_exit_cb_addr() -> int | None:
+    """Return C function pointer address for ``roce_host_poll_busy_exit_cb``."""
+    lib = _LIB
+    if lib is None:
+        return None
+    return ctypes.cast(lib.roce_host_poll_busy_exit_cb, ctypes.c_void_p).value
+
+
+def get_host_poll_busy() -> int:
+    """Return current prefill poll-busy refcount (0 if proxy not loaded)."""
+    lib = _LIB
+    return int(lib.roce_get_host_poll_busy()) if lib is not None else 0
+
+
+def get_host_busy_callbacks() -> HostBusyCallbacks | None:
+    """Return bound host-busy and poll-busy callables + C callback pointers if proxy is loaded.
+
+    Never triggers native compilation or library loading when no RoCE proxy has
+    been initialized in this process.
+    """
+    lib = _LIB
+    if lib is None:
+        return None
+    return HostBusyCallbacks(
+        enter=lib.roce_host_busy_enter,
+        exit=lib.roce_host_busy_exit,
+        exit_cb_ptr=ctypes.cast(lib.roce_host_busy_exit_cb, ctypes.c_void_p),
+        poll_enter=lib.roce_host_poll_busy_enter,
+        poll_exit=lib.roce_host_poll_busy_exit,
+        poll_exit_cb_ptr=ctypes.cast(lib.roce_host_poll_busy_exit_cb, ctypes.c_void_p),
+    )
+
+
+@contextlib.contextmanager
+def host_busy(*, poll: bool = False):
+    """Context manager holding the RoCE proxy awake for the enclosed scope."""
+    if poll:
+        host_poll_busy_enter()
+        try:
+            yield
+        finally:
+            host_poll_busy_exit()
+    else:
+        host_busy_enter()
+        try:
+            yield
+        finally:
+            host_busy_exit()
 
 
 class Layout:

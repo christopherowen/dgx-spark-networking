@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.8.0 (2026-12-17)
+
+- **Unified C/C++ library surface and binding abstractions (`include/` + `libsparknet_roce`)**:
+  - Added `include/sparknet_version.h` (`SPARKNET_VERSION_MAJOR/MINOR/PATCH/NUMBER`,
+    `SPARKNET_VERSION_AT_LEAST`, runtime `sparknet_version_string()` / `sparknet_version_number()`).
+  - Added `include/sparknet_config.h` and zero-dependency C11 `sparknet/oneshot/_roce_config.c`
+    (`sparknet_rank_config_t`, `sparknet_load_rank_config()`, `sparknet_parse_rank_config()`,
+    `sparknet_parse_cidr_v4()`, `sparknet_parse_topology()`, `sparknet_env_traffic_class()`) so
+    native C/C++/Rust consumers no longer duplicate `nodes.json` and CIDR parsing.
+  - Added config-based constructors `roce_create_from_config()`, `roce_p2p_create_from_config()`,
+    and `roce_mesh_create_from_config()`, named stat enums across all three transports, and
+    `roce_mesh_blob_bytes()` (`uint64_t`, consistent with `roce_blob_bytes()` / `roce_p2p_blob_bytes()`).
+  - Added umbrella C header `include/sparknet.h` and header-only C++17 RAII bindings
+    `include/sparknet.hpp` (`sparknet::RankConfig`, `sparknet::RoceProxy`, `sparknet::RoceMesh`,
+    `sparknet::RoceP2P`, `sparknet::HostBusyGuard`).
+  - Added `make install`, `build/sparknet-roce.pc` (`pkg-config`), and `make test-c` (C/C++17
+    ASan+UBSan unit test).
+- **Public Python host-proxy lifecycle & native path API**:
+  - Exported `proxy_loaded()`, `proxy_abi_version()`, `wake_proxies()`, `set_host_wake()`,
+    `get_host_wake()`, `host_busy_enter/exit/exit_cb_addr()`, `host_poll_busy_enter/exit/exit_cb_addr()`,
+    `get_host_busy_callbacks()` (`HostBusyCallbacks`), `host_busy()`, and
+    `collective_kernel_builders()` from `sparknet.oneshot` so Python integrations (such as vLLM /
+    `spark-ds41f`) never reach into private `sparknet.oneshot._proxy._LIB` or `_*_tilelang._build`.
+  - Added CPU-only `sparknet.native` (`include_dir()`, `c_sources()`, `cflags()`, `ldflags()`)
+    and CLI `sparknet paths`, with `include/` headers automatically bundled into built wheels
+    (`sparknet/_include/`).
+  - Fully backwards-compatible with `0.7.1` (`API_VERSION == 3`, `ROCE_ABI_VERSION == 10`).
+
 ## 0.7.1 (2026-12-17)
 
 - **Single-doorbell split-half cut-through for `ring4` `roce_ctx_t` (`_roce_proxy.c`)**:

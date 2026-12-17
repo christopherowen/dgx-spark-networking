@@ -43,6 +43,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__has_include)
+#if __has_include("sparknet_config.h")
+#include "sparknet_config.h"
+#else
+#include "../../include/sparknet_config.h"
+#endif
+#else
+#include "sparknet_config.h"
+#endif
 #include <string.h>
 #include <sys/mman.h>
 #ifdef __linux__
@@ -4497,4 +4506,71 @@ void roce_mesh_destroy(roce_mesh_t *m) {
     }
     free(m->aux_buf);
     free(m);
+}
+
+uint64_t roce_mesh_blob_bytes(void) {
+    return (uint64_t)roce_mesh_blob_size();
+}
+
+roce_ctx_t *roce_create_from_config(const sparknet_rank_config_t *cfg,
+                                    void *region, uint64_t region_bytes,
+                                    uint64_t slot_bytes, char *err, size_t err_cap) {
+    if (!cfg) {
+        if (err && err_cap) snprintf(err, err_cap, "roce_create_from_config: NULL config");
+        return NULL;
+    }
+    if (cfg->n_hca < 1 || cfg->n_hca > ROCE_MAX_LOCAL_HCAS) {
+        if (err && err_cap) snprintf(err, err_cap, "roce_create_from_config: invalid n_hca %d", cfg->n_hca);
+        return NULL;
+    }
+    const char *hca_ptrs[ROCE_MAX_LOCAL_HCAS];
+    for (int h = 0; h < cfg->n_hca; h++) hca_ptrs[h] = cfg->hca_names[h];
+    return roce_create(
+        cfg->world, cfg->rank, hca_ptrs, cfg->n_hca,
+        cfg->route_hca, cfg->n_stripes,
+        cfg->gid_network, cfg->gid_prefix,
+        cfg->traffic_class, cfg->ring4,
+        region, region_bytes, slot_bytes, err, (uint64_t)err_cap);
+}
+
+roce_p2p_ctx_t *roce_p2p_create_from_config(const sparknet_rank_config_t *cfg,
+                                            void *region, uint64_t region_bytes,
+                                            uint64_t slot_bytes, char *err, size_t err_cap) {
+    if (!cfg) {
+        if (err && err_cap) snprintf(err, err_cap, "roce_p2p_create_from_config: NULL config");
+        return NULL;
+    }
+    if (cfg->n_hca < 1 || cfg->n_hca > ROCE_MAX_LOCAL_HCAS) {
+        if (err && err_cap) snprintf(err, err_cap, "roce_p2p_create_from_config: invalid n_hca %d", cfg->n_hca);
+        return NULL;
+    }
+    const char *hca_ptrs[ROCE_MAX_LOCAL_HCAS];
+    for (int h = 0; h < cfg->n_hca; h++) hca_ptrs[h] = cfg->hca_names[h];
+    return roce_p2p_create(
+        cfg->world, cfg->rank, hca_ptrs, cfg->n_hca,
+        cfg->route_hca, cfg->n_stripes,
+        cfg->gid_network, cfg->gid_prefix,
+        cfg->traffic_class,
+        region, region_bytes, slot_bytes, err, (uint64_t)err_cap);
+}
+
+roce_mesh_t *roce_mesh_create_from_config(const sparknet_rank_config_t *cfg,
+                                          void *slab_ptr, size_t slab_bytes,
+                                          void *out_blob, char *err_buf, size_t err_cap) {
+    if (!cfg) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "roce_mesh_create_from_config: NULL config");
+        return NULL;
+    }
+    if (cfg->n_hca < 1 || cfg->n_hca > ROCE_MAX_LOCAL_HCAS) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "roce_mesh_create_from_config: invalid n_hca %d", cfg->n_hca);
+        return NULL;
+    }
+    const char *hca_ptrs[ROCE_MAX_LOCAL_HCAS];
+    for (int h = 0; h < cfg->n_hca; h++) hca_ptrs[h] = cfg->hca_names[h];
+    return roce_mesh_create(
+        cfg->rank, cfg->world, cfg->ring4,
+        slab_ptr, slab_bytes,
+        cfg->n_hca, hca_ptrs, cfg->gid_network, cfg->gid_prefix,
+        cfg->n_stripes, cfg->route_hca, cfg->traffic_class,
+        out_blob, err_buf, err_cap);
 }
