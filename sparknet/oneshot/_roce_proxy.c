@@ -1187,10 +1187,124 @@ static int post_fragment_data_only(roce_ctx_t *c, uint32_t seq,
     return 0;
 }
 
+static int post_split_half(roce_ctx_t *c, uint32_t seq,
+                           int rel_origin, int loc_origin, int p,
+                           uint8_t *rel_send, int lane,
+                           uint64_t rel_off, uint32_t rel_bytes, int rel_flag_lane,
+                           uint8_t *loc_send, uint64_t loc_off, uint32_t loc_bytes,
+                           int loc_flag_lane) {
+    uint32_t slot = seq & 1u;
+    uint32_t seq_copy = seq;
+    uint64_t prog_val = ((uint64_t)seq << 32) | 1ull;
+    int h = c->route_hca[p][lane];
+    roce_hca_t *hca = &c->hca[h];
+    // Up to four work requests chained in one ibv_post_send (1 doorbell, 1 CQE).
+    while (hca->outstanding[p] >= ROCE_SEND_DEPTH / 8) {
+        if (drain_cq(c, h) != 0) return -1;
+        if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
+            snprintf(c->err, sizeof(c->err),
+                     "RoCE proxy stopped with %u writes outstanding to rank %d",
+                     hca->outstanding[p], p);
+            return -1;
+        }
+    }
+    uint64_t remote = c->peer_addr[p];
+    uint32_t rkey = c->peer_rkey[lane][p];
+    uint64_t rel_recv = remote + c->recv_off +
+        ((uint64_t)rel_origin * ROCE_SLOTS + slot) * c->slot_bytes;
+    uint64_t rel_flag = remote + c->flag_off +
+        (((uint64_t)rel_origin * ROCE_SLOTS + slot) * (uint64_t)flag_lanes(c) +
+         (uint64_t)rel_flag_lane) * ROCE_FLAG_STRIDE;
+    uint64_t loc_recv = remote + c->recv_off +
+        ((uint64_t)loc_origin * ROCE_SLOTS + slot) * c->slot_bytes;
+    uint64_t loc_flag = remote + c->flag_off +
+        (((uint64_t)loc_origin * ROCE_SLOTS + slot) * (uint64_t)flag_lanes(c) +
+         (uint64_t)loc_flag_lane) * ROCE_FLAG_STRIDE;
+
+    struct ibv_sge sge[4];
+    struct ibv_send_wr wr[4];
+    memset(wr, 0, sizeof(wr));
+    int n = 0;
+
+    if (rel_bytes != 0u) {
+        sge[n] = (struct ibv_sge){
+            .addr = (uint64_t)(uintptr_t)(rel_send + rel_off),
+            .length = rel_bytes,
+            .lkey = hca->mr->lkey,
+        };
+        wr[n].wr_id = (uint64_t)p;
+        wr[n].sg_list = &sge[n];
+        wr[n].num_sge = 1;
+        wr[n].opcode = IBV_WR_RDMA_WRITE;
+        if (rel_bytes <= hca->max_inline_data) wr[n].send_flags = IBV_SEND_INLINE;
+        wr[n].wr.rdma.remote_addr = rel_recv + rel_off;
+        wr[n].wr.rdma.rkey = rkey;
+        n++;
+    }
+    // Cache line 1 (+64 B) progress word (unsignaled inline): wakes the
+    // neighbour's relay immediately after rel_bytes lands, while loc_bytes
+    // continues streaming on the same QP.
+    sge[n] = (struct ibv_sge){
+        .addr = (uint64_t)(uintptr_t)&prog_val,
+        .length = sizeof(prog_val),
+        .lkey = 0,
+    };
+    wr[n].wr_id = (uint64_t)p;
+    wr[n].sg_list = &sge[n];
+    wr[n].num_sge = 1;
+    wr[n].opcode = IBV_WR_RDMA_WRITE;
+    wr[n].send_flags = IBV_SEND_INLINE;
+    wr[n].wr.rdma.remote_addr = rel_flag + 64u;
+    wr[n].wr.rdma.rkey = rkey;
+    n++;
+
+    if (loc_bytes != 0u) {
+        sge[n] = (struct ibv_sge){
+            .addr = (uint64_t)(uintptr_t)(loc_send + loc_off),
+            .length = loc_bytes,
+            .lkey = hca->mr->lkey,
+        };
+        wr[n].wr_id = (uint64_t)p;
+        wr[n].sg_list = &sge[n];
+        wr[n].num_sge = 1;
+        wr[n].opcode = IBV_WR_RDMA_WRITE;
+        if (loc_bytes <= hca->max_inline_data) wr[n].send_flags = IBV_SEND_INLINE;
+        wr[n].wr.rdma.remote_addr = loc_recv + loc_off;
+        wr[n].wr.rdma.rkey = rkey;
+        n++;
+    }
+    sge[n] = (struct ibv_sge){
+        .addr = (uint64_t)(uintptr_t)&seq_copy,
+        .length = sizeof(seq_copy),
+        .lkey = 0,
+    };
+    wr[n].wr_id = (uint64_t)p;
+    wr[n].sg_list = &sge[n];
+    wr[n].num_sge = 1;
+    wr[n].opcode = IBV_WR_RDMA_WRITE;
+    wr[n].send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+    wr[n].wr.rdma.remote_addr = loc_flag;
+    wr[n].wr.rdma.rkey = rkey;
+    n++;
+
+    for (int i = 0; i < n - 1; i++) wr[i].next = &wr[i + 1];
+    struct ibv_send_wr *bad = NULL;
+    int rc = ibv_post_send(hca->qp[p], &wr[0], &bad);
+    if (rc != 0) {
+        set_err(c, "ibv_post_send(split_half)", rc);
+        return -1;
+    }
+    hca->outstanding[p] += 1;
+    hca->bytes_posted += (uint64_t)rel_bytes + (uint64_t)loc_bytes;
+    return 0;
+}
+
 static inline uint32_t ring4_cutthrough_chunk(uint32_t nbytes, uint32_t rel_bytes) {
-    if (nbytes < 65536u) return 0u;
-    uint32_t chunk = (nbytes < 524288u) ? 32768u : ((nbytes < 2097152u) ? 65536u : 131072u);
-    return (rel_bytes > chunk) ? chunk : 0u;
+    // One-piece split-half cut-through: chaining rel_bytes + progress + loc_bytes +
+    // flag into one ibv_post_send lets hop-2 queue behind loc_bytes with zero extra
+    // doorbells and zero multi-chunk fragmentation.
+    if (nbytes < 8192u || rel_bytes == 0u) return 0u;
+    return rel_bytes;
 }
 
 static void stripe_range(uint32_t nbytes, int width, int lane,
@@ -1386,11 +1500,13 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
         }
     } else {
         int active_stripes = single_lane ? 1 : c->n_stripes;
+        int exchange_chained_direct = 0;
         if (c->ring4 == 1 && exchange) {
             // Post the opposite rank's two disjoint halves first so the
             // neighbours can relay hop 2 while the direct neighbour payloads
-            // traverse hop 1 on the same QPs. For large payloads, interleave
-            // cut-through chunks across both directions and all lanes.
+            // traverse hop 1 on the same QPs. When split-half cut-through is
+            // active (max_chunks == 1), chain opposite relay + progress +
+            // direct neighbour + GPU flag into one ibv_post_send per (lane, dir).
             int next = (c->rank + 1) % c->world;
             int prev = (c->rank + c->world - 1) % c->world;
             int opp = (c->rank + 2) % c->world;
@@ -1398,6 +1514,8 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
             uint32_t max_chunks = 0u;
             uint32_t frag_off[2 * ROCE_MAX_STRIPES] = {0};
             uint32_t frag_len[2 * ROCE_MAX_STRIPES] = {0};
+            uint32_t full_off[2 * ROCE_MAX_STRIPES] = {0};
+            uint32_t full_len[2 * ROCE_MAX_STRIPES] = {0};
             uint32_t frag_chk[2 * ROCE_MAX_STRIPES] = {0};
             uint32_t frag_cnt[2 * ROCE_MAX_STRIPES] = {0};
             for (int lane = 0; lane < active_stripes; lane++) {
@@ -1405,6 +1523,8 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
                 stripe_range(nbytes, active_stripes, lane, &offset, &packs);
                 uint32_t first = (packs + ((seq + (uint32_t)lane) & 1u)) / 2;
                 int f0 = 2 * lane, f1 = 2 * lane + 1;
+                full_off[f0] = full_off[f1] = offset * 16u;
+                full_len[f0] = full_len[f1] = packs * 16u;
                 frag_off[f0] = offset * 16u;
                 frag_len[f0] = first * 16u;
                 frag_off[f1] = (offset + first) * 16u;
@@ -1429,6 +1549,28 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
                                       frag_off[f1], frag_len[f1], f1) != 0)
                         return -1;
                 }
+            } else if (max_chunks == 1u) {
+                for (int lane = 0; lane < active_stripes; lane++) {
+                    for (int dir = 0; dir < 2; dir++) {
+                        int f = 2 * lane + dir;
+                        int nb = (dir == 0) ? next : prev;
+                        uint8_t *nb_send = send + (size_t)nb * nbytes;
+                        if (frag_chk[f] > 0u) {
+                            if (post_split_half(c, seq, nb, c->rank, nb,
+                                                opp_send, lane, frag_off[f], frag_len[f], f,
+                                                nb_send, full_off[f], full_len[f], lane) != 0)
+                                return -1;
+                        } else {
+                            if (post_fragment(c, seq, nb, nb, opp_send, lane,
+                                              frag_off[f], frag_len[f], f) != 0)
+                                return -1;
+                            if (post_fragment(c, seq, c->rank, nb, nb_send, lane,
+                                              full_off[f], full_len[f], lane) != 0)
+                                return -1;
+                        }
+                    }
+                }
+                exchange_chained_direct = 1;
             } else {
                 for (uint32_t ci = 0; ci < max_chunks; ci++) {
                     for (int lane = 0; lane < active_stripes; lane++) {
@@ -1455,10 +1597,11 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
                 }
             }
         }
-        if (c->ring4 == 1 && !exchange && !single_lane && nbytes >= 65536u) {
-            // Cut-through broadcast on ring4: send each neighbour's relayed half
-            // first in interleaved chunks (with +64 B progress words) so hop-2
-            // starts immediately, then send the local-only half with the GPU flag.
+        if (c->ring4 == 1 && !exchange && !single_lane && nbytes >= 8192u) {
+            // Split-half cut-through broadcast on ring4: chain each neighbour's
+            // relayed half + progress word + local-only half + GPU flag into
+            // one ibv_post_send per (lane, dir) so hop-2 starts immediately
+            // behind loc_bytes with zero extra doorbells.
             int next = (c->rank + 1) % c->world;
             int prev = (c->rank + c->world - 1) % c->world;
             uint32_t max_chunks = 0u;
@@ -1500,6 +1643,23 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
                         if (post_peer(c, seq, nbytes, c->rank, p, send) != 0) return -1;
                     }
                 }
+            } else if (max_chunks == 1u) {
+                for (int lane = 0; lane < active_stripes; lane++) {
+                    for (int dir = 0; dir < 2; dir++) {
+                        int f = 2 * lane + dir;
+                        int nb = (dir == 0) ? next : prev;
+                        if (frag_chk[f] > 0u) {
+                            if (post_split_half(c, seq, c->rank, c->rank, nb,
+                                                send, lane, rel_off[f], rel_len[f], lane,
+                                                send, loc_off[f], loc_len[f], lane) != 0)
+                                return -1;
+                        } else {
+                            if (post_fragment(c, seq, c->rank, nb, send, lane,
+                                              full_off[f], full_len[f], lane) != 0)
+                                return -1;
+                        }
+                    }
+                }
             } else {
                 for (uint32_t ci = 0; ci < max_chunks; ci++) {
                     for (int lane = 0; lane < active_stripes; lane++) {
@@ -1533,7 +1693,7 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
                     }
                 }
             }
-        } else {
+        } else if (!exchange_chained_direct) {
             for (int step = 1; step < c->world; step++) {
                 int p = (c->rank + step) % c->world;
                 if (adjacent(c->world, c->rank, p, c->ring4)) {
