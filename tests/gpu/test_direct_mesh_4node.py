@@ -69,7 +69,7 @@ def main() -> None:
     set_host_wake(True)
     mesh = DirectMesh(
         dist.group.WORLD,
-        slab_bytes=512 * 1024 * 1024,
+        slab_bytes=768 * 1024 * 1024,
         timeout_ms=10_000,
         device=device,
     )
