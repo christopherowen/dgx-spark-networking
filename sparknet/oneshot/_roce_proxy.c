@@ -5166,7 +5166,14 @@ static void *mesh_worker_main(void *arg) {
                 );
             }
             if (rc != 0) {
+                fprintf(stderr, "[sparknet-mesh rank=%d] op=%d seq=%llu failed: %s\n",
+                        m->rank, op.op_kind, (unsigned long long)next_seq, m->err);
+                fflush(stderr);
                 atomic_store_explicit(&m->failed, 1, memory_order_release);
+                _Atomic uint64_t *done = (_Atomic uint64_t *)((uint8_t *)m->slab_ptr +
+                                                              roce_mesh_worker_done_off(m->worker_ctrl_off, slot));
+                atomic_store_explicit(done, next_seq, memory_order_release);
+                atomic_store_explicit(&m->worker_done_seq, next_seq, memory_order_release);
                 return NULL;
             }
             _Atomic uint64_t *done = (_Atomic uint64_t *)((uint8_t *)m->slab_ptr +
