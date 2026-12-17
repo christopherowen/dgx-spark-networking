@@ -19,6 +19,7 @@ launchers are prepared.
 
 from __future__ import annotations
 
+from ._proxy import set_host_wake, wake_all as wake_proxies
 from ._freeze import (
     KernelResolutionFrozenError,
     freeze_kernel_resolution,
@@ -58,6 +59,8 @@ __all__ = [
     "TOPOLOGIES",
     "discover_hcas",
     "freeze_kernel_resolution",
+    "set_host_wake",
+    "wake_proxies",
     "is_supported",
     "kernel_resolution_frozen",
     "thaw_kernel_resolution",

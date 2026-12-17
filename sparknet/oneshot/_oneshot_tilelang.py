@@ -25,7 +25,7 @@ import time
 from typing import Callable
 
 from . import trace as _trace
-from ._device import PACK_BYTES, render_source
+from ._device import PACK_BYTES, default_single_lane_max_bytes, render_source
 from ._freeze import raise_if_kernel_resolution_frozen
 from ._kernels import Launch
 
@@ -74,7 +74,9 @@ def _build(dtype_name: str, world_size: int, rank: int, threads: int, slots: int
     lanes, neighbor_lanes = _lanes(hca_count, ring4)
     source = render_source(world_size=world_size, rank=rank, slots=slots, flag_stride=flag_stride,
                            hca_count=lanes, neighbor_lanes=neighbor_lanes,
-                           trace=_trace.device_defines() if traced else None)
+                           trace=_trace.device_defines() if traced else None,
+                           ring4=ring4,
+                           single_lane_max_bytes=default_single_lane_max_bytes(hca_count, ring4))
     reduce_pack = _REDUCE_FUNCTION[dtype_name]
     resident = _resident_blocks(threads)
     pack_words = PACK_BYTES // 4
@@ -153,11 +155,13 @@ def _build(dtype_name: str, world_size: int, rank: int, threads: int, slots: int
                     T.call_extern("roce_wait_peers", bx, tx, T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"), seq,
                                   T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
                                   T.address_of(counters[rung_index]), T.address_of(counters[arrival_index]),
-                                  T.call_extern("roce_trace_record_if", trace_base, seq, T.cast(bx == 0, T.int32), dtype="handle"), dtype="handle")
+                                  T.call_extern("roce_trace_record_if", trace_base, seq, T.cast(bx == 0, T.int32), dtype="handle"),
+                                  T.cast(nbytes, T.uint32), dtype="handle")
                 else:
                     T.call_extern("roce_wait_peers", bx, tx, T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"), seq,
                                   T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
-                                  T.address_of(counters[rung_index]), T.address_of(counters[arrival_index]), dtype="handle")
+                                  T.address_of(counters[rung_index]), T.address_of(counters[arrival_index]),
+                                  T.cast(nbytes, T.uint32), dtype="handle")
                 T.sync_threads()
                 if bx == 0:
                     if tx == 0:

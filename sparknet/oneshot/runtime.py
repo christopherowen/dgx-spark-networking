@@ -53,7 +53,7 @@ from ._kernels import (
     reduce_launcher,
     reducescatter_launcher,
 )
-from ._proxy import Layout, Proxy, load as _load_proxy_library
+from ._proxy import Layout, Proxy, load as _load_proxy_library, wake_all as _wake_proxies
 
 logger = logging.getLogger(__name__)
 
@@ -1121,6 +1121,7 @@ class RoceOneshotAllReduce:
                     "RoCE collectives must all be captured on one stream"
                 )
             return
+        _wake_proxies()
         if self._last_stream is not None and current != self._last_stream:
             current.wait_event(self._stream_event)
 

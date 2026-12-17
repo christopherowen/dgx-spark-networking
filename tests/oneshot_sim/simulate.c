@@ -10,17 +10,19 @@ struct transfer {
     struct transfer *next;
     uint8_t *source, *dest;
     size_t bytes;
-    uint32_t inline_value;
-    int inline_data, signaled;
+    uint8_t inline_buf[ROCE_MAX_INLINE_DATA];
+    int inline_data, is_flag, signaled;
     uint64_t id;
 };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static roce_ctx_t *ranks[4];
 static roce_p2p_ctx_t *p2p_ranks[4];
+static roce_mesh_t *mesh_ranks[4];
 static uint32_t rng = 1;
 static unsigned random_u32(void) { rng ^= rng << 13; rng ^= rng >> 17; return rng ^= rng << 5; }
-static int world, ring4, stripes, rotate, exchange_mode, p2p_mode;
-static uint64_t messages;
+static int world, ring4, stripes, rotate, exchange_mode, single_lane_mode, p2p_mode, mesh_mode;
+static uint64_t messages, inline_payloads, cutthrough_progress_writes, cutthrough_relay_chunks;
+static size_t sim_slot_bytes = 4096;
 static unsigned posted_in_round[4];
 static uint32_t posted_seq[4];
 static uint64_t direct_bytes[4][4], relay_bytes[4][4], stage_bytes[4][4];
@@ -30,6 +32,50 @@ static unsigned char written_valid[4][4][4096 / 16];
 int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr **bad) {
     (void)bad;
     assert(qp && qp->source != qp->dest);
+    if (mesh_mode) {
+        roce_mesh_t *c = mesh_ranks[qp->source], *d = mesh_ranks[qp->dest];
+        if (c->ring4 == 1) assert((qp->source + 2) % 4 != qp->dest);
+        pthread_mutex_lock(&lock);
+        for (; wr; wr = wr->next) {
+            assert(wr->num_sge == 1 && wr->opcode == IBV_WR_RDMA_WRITE);
+            struct transfer *t = calloc(1, sizeof(*t));
+            t->source = (uint8_t *)(uintptr_t)wr->sg_list->addr;
+            t->dest = (uint8_t *)(uintptr_t)wr->wr.rdma.remote_addr;
+            t->bytes = wr->sg_list->length;
+            int dest_in_slab = (t->dest >= (uint8_t *)d->slab_ptr &&
+                                t->dest + t->bytes <= (uint8_t *)d->slab_ptr + d->slab_bytes);
+            int dest_in_aux = (t->dest >= d->aux_buf &&
+                               t->dest + t->bytes <= d->aux_buf + d->aux_bytes);
+            assert(dest_in_slab || dest_in_aux);
+            if (dest_in_slab) {
+                assert(wr->wr.rdma.rkey == c->peer_slab_rkey[qp->dest][qp->hca & 1]);
+            } else {
+                assert(wr->wr.rdma.rkey == c->peer_aux_rkey[qp->dest][qp->hca & 1]);
+            }
+            t->inline_data = !!(wr->send_flags & IBV_SEND_INLINE);
+            t->is_flag = (wr->next == NULL);
+            t->signaled = !!(wr->send_flags & IBV_SEND_SIGNALED);
+            if (t->inline_data) {
+                assert(t->bytes > 0 && t->bytes <= c->hca[qp->hca].max_inline_data);
+                memcpy(t->inline_buf, t->source, t->bytes);
+                if (!t->is_flag) inline_payloads++;
+            } else {
+                int src_in_slab = (t->source >= (uint8_t *)c->slab_ptr &&
+                                   t->source + t->bytes <= (uint8_t *)c->slab_ptr + c->slab_bytes);
+                int src_in_aux = (t->source >= c->aux_buf &&
+                                  t->source + t->bytes <= c->aux_buf + c->aux_bytes);
+                assert(src_in_slab || src_in_aux);
+                if (src_in_slab) assert(wr->sg_list->lkey == c->hca[qp->hca].slab_mr->lkey);
+                else assert(wr->sg_list->lkey == c->hca[qp->hca].aux_mr->lkey);
+            }
+            t->id = wr->wr_id;
+            if (qp->tail) qp->tail->next = t; else qp->head = t;
+            qp->tail = t;
+            messages++;
+        }
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
     if (p2p_mode) {
         pthread_mutex_lock(&lock);
         for (; wr; wr = wr->next) {
@@ -41,10 +87,16 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
             roce_p2p_ctx_t *c = p2p_ranks[qp->source], *d = p2p_ranks[qp->dest];
             assert(t->dest >= d->region && t->dest + t->bytes <= d->region + d->region_bytes);
             t->inline_data = !!(wr->send_flags & IBV_SEND_INLINE);
+            t->is_flag = (wr->next == NULL);
             t->signaled = !!(wr->send_flags & IBV_SEND_SIGNALED);
             if (t->inline_data) {
-                assert(t->bytes == 4);
-                memcpy(&t->inline_value, t->source, 4);
+                assert(t->bytes > 0 && t->bytes <= c->hca[qp->hca].max_inline_data);
+                if (t->is_flag) {
+                    assert(t->bytes == 4);
+                } else {
+                    inline_payloads++;
+                }
+                memcpy(t->inline_buf, t->source, t->bytes);
             } else {
                 assert(t->source >= c->region && t->source + t->bytes <= c->region + c->region_bytes);
                 assert(wr->sg_list->lkey == c->hca[qp->hca].mr->lkey);
@@ -77,7 +129,7 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
         assert(ordinal < 8);
         assert(qp->hca == (r + (int)(seq & 3u) + (int)(ordinal % 4)) % 4);
         assert((qp->dest == (r+2)%4) == ((ordinal / 4 + (seq & 1u)) % 2));
-    } else if (ring4 == 0) {
+    } else if (ring4 == 0 && !single_lane_mode) {
         struct ibv_send_wr *last = wr;
         while (last->next) last = last->next;
         uint32_t seq;
@@ -102,33 +154,54 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
         roce_ctx_t *c = ranks[qp->source], *d = ranks[qp->dest];
         assert(t->dest >= d->region && t->dest + t->bytes <= d->region + d->region_bytes);
         t->inline_data = !!(wr->send_flags & IBV_SEND_INLINE);
+        t->is_flag = (t->dest >= d->region + d->flag_off && t->dest < d->region + d->send_off);
         t->signaled = !!(wr->send_flags & IBV_SEND_SIGNALED);
         if (t->inline_data) {
-            assert(t->bytes == 4);
-            memcpy(&t->inline_value, t->source, 4);
+            assert(t->bytes > 0 && t->bytes <= c->hca[qp->hca].max_inline_data);
+            memcpy(t->inline_buf, t->source, t->bytes);
+            if (t->is_flag) {
+                assert(t->bytes == 4 || t->bytes == 8);
+                if (t->bytes == 8) cutthrough_progress_writes++;
+            } else {
+                inline_payloads++;
+            }
         } else {
             assert(t->source >= c->region && t->source + t->bytes <= c->region + c->region_bytes);
             assert(wr->sg_list->lkey == c->hca[qp->hca].mr->lkey);
-            if (ring4 == 1) {
-                size_t offset = (size_t)(t->dest - d->region - d->recv_off);
-                int origin = (int)(offset / (2 * d->slot_bytes));
-                assert(origin >= 0 && origin < world);
-                uint32_t seq;
-                assert(wr->next && (wr->next->send_flags & IBV_SEND_INLINE));
-                memcpy(&seq, (void *)(uintptr_t)wr->next->sg_list->addr, 4);
-                if (origin == qp->source) {
-                    assert(qp->dest == (origin + 1) % 4 || qp->dest == (origin + 3) % 4);
-                    direct_bytes[origin][qp->dest] += t->bytes;
-                } else if (origin == qp->dest) {
-                    assert(exchange_mode);
-                    assert(qp->dest == (qp->source + 1) % 4 || qp->dest == (qp->source + 3) % 4);
-                    stage_bytes[qp->source][qp->dest] += t->bytes;
+        }
+        if (!t->is_flag && ring4 == 1) {
+            size_t offset = (size_t)(t->dest - d->region - d->recv_off);
+            int origin = (int)(offset / (2 * d->slot_bytes));
+            assert(origin >= 0 && origin < world);
+            uint32_t seq;
+            if (wr->next && (wr->next->send_flags & IBV_SEND_INLINE)) {
+                if (wr->next->sg_list->length == 4) {
+                    memcpy(&seq, (void *)(uintptr_t)wr->next->sg_list->addr, 4);
                 } else {
-                    assert(qp->dest == (origin + 2) % 4);
-                    relay_bytes[qp->source][qp->dest] += t->bytes;
+                    assert(wr->next->sg_list->length == 8);
+                    uint64_t pv;
+                    memcpy(&pv, (void *)(uintptr_t)wr->next->sg_list->addr, 8);
+                    seq = (uint32_t)(pv >> 32);
                 }
-                // Every pack reaches each consumer exactly once, even when
-                // the two routes deliver flags/data at very different times.
+            } else {
+                assert(origin != qp->source && origin != qp->dest);
+                seq = c->last_seq + 1u;
+                cutthrough_relay_chunks++;
+            }
+            if (origin == qp->source) {
+                assert(qp->dest == (origin + 1) % 4 || qp->dest == (origin + 3) % 4);
+                direct_bytes[origin][qp->dest] += t->bytes;
+            } else if (origin == qp->dest) {
+                assert(exchange_mode);
+                assert(qp->dest == (qp->source + 1) % 4 || qp->dest == (qp->source + 3) % 4);
+                stage_bytes[qp->source][qp->dest] += t->bytes;
+            } else {
+                assert(qp->dest == (origin + 2) % 4);
+                relay_bytes[qp->source][qp->dest] += t->bytes;
+            }
+            // Every pack reaches each consumer exactly once, even when
+            // the two routes deliver flags/data at very different times.
+            if (d->slot_bytes == 4096) {
                 size_t begin = (offset % d->slot_bytes) / 16;
                 for (size_t i = begin; i < begin + t->bytes / 16; i++) {
                     assert(!written_valid[origin][qp->dest][i] || written_seq[origin][qp->dest][i] != seq);
@@ -157,11 +230,37 @@ int ibv_poll_cq(struct ibv_cq *cq, int max, struct ibv_wc *wc) {
     pthread_mutex_unlock(&lock);
     return n;
 }
+static void deliver_mesh_desc(struct transfer *t) {
+    roce_mesh_relay_desc_t src_d;
+    memset(&src_d, 0, sizeof(src_d));
+    memcpy(&src_d, t->inline_buf, ROCE_MESH_DESC_WIRE_BYTES);
+    roce_mesh_relay_desc_t *dst_d = (roce_mesh_relay_desc_t *)t->dest;
+    dst_d->remote_data_off = src_d.remote_data_off;
+    dst_d->remote_flag_off = src_d.remote_flag_off;
+    dst_d->flag_val = src_d.flag_val;
+    dst_d->data_bytes = src_d.data_bytes;
+    dst_d->flags = src_d.flags;
+    __atomic_store_n(&dst_d->seq_head, src_d.seq_head, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst_d->seq_tail, src_d.seq_tail, __ATOMIC_RELEASE);
+}
 static void deliver(struct ibv_qp *q) {
     if (!q || !q->head) return;
     struct transfer *t = q->head;
-    if (t->inline_data) __atomic_store_n((uint32_t *)t->dest, t->inline_value, __ATOMIC_RELEASE);
-    else memcpy(t->dest, t->source, t->bytes);
+    if (t->inline_data && t->is_flag && t->bytes == 4) {
+        uint32_t v;
+        memcpy(&v, t->inline_buf, 4);
+        __atomic_store_n((uint32_t *)t->dest, v, __ATOMIC_RELEASE);
+    } else if (t->inline_data && t->is_flag && t->bytes == 8) {
+        uint64_t v;
+        memcpy(&v, t->inline_buf, 8);
+        __atomic_store_n((uint64_t *)t->dest, v, __ATOMIC_RELEASE);
+    } else if (t->inline_data && t->is_flag && t->bytes == ROCE_MESH_DESC_WIRE_BYTES) {
+        deliver_mesh_desc(t);
+    } else if (t->inline_data) {
+        memcpy(t->dest, t->inline_buf, t->bytes);
+    } else {
+        memcpy(t->dest, t->source, t->bytes);
+    }
     if (t->signaled) {
         assert(q->cq->write - q->cq->read < 1024);
         q->cq->entries[q->cq->write++ % 1024] = (struct ibv_wc){.wr_id=t->id, .status=IBV_WC_SUCCESS};
@@ -183,6 +282,9 @@ static uint32_t *flag(roce_ctx_t *c, int src, uint32_t seq, int lane) {
     return (uint32_t *)(c->region + c->flag_off + (((size_t)src * 2 + (seq & 1)) * flag_lanes(c) + lane) * ROCE_FLAG_STRIDE);
 }
 static int receive_lanes(int rank, int peer) {
+    if (single_lane_mode && !rotate) {
+        return (ring4 == 1 && peer == (rank + 2) % world) ? 2 : 1;
+    }
     if (ring4 == 1 && peer == (rank + 2) % world) return 2 * stripes;
     return peer_width(world, rank, peer, stripes);
 }
@@ -200,11 +302,11 @@ static void setup(uint32_t seed) {
     memset(stage_bytes, 0, sizeof(stage_bytes));
     memset(written_valid, 0, sizeof(written_valid));
     uint64_t layout[7];
-    assert(!roce_layout(world, 4096, layout));
+    assert(!roce_layout(world, sim_slot_bytes, layout));
     for (int r = 0; r < world; r++) {
         roce_ctx_t *c = ranks[r] = calloc(1, sizeof(*c));
         c->world = world; c->rank = r; c->ring4 = ring4; c->n_stripes = stripes; c->mesh_rotate = rotate; c->n_hca = stripes == 4 ? 4 : 2 * stripes;
-        c->slot_bytes=4096; c->region_bytes=layout[4]; c->region=calloc(1, layout[4]);
+        c->slot_bytes=sim_slot_bytes; c->region_bytes=layout[4]; c->region=calloc(1, layout[4]);
         c->recv_off=layout[0]; c->flag_off=layout[1]; c->send_off=layout[2]; c->ctrl_off=layout[3];
         memset(c->route_hca, 255, sizeof(c->route_hca));
         for (int h = 0; h < c->n_hca; h++) {
@@ -212,6 +314,7 @@ static void setup(uint32_t seed) {
             c->hca[h].mr=calloc(1, sizeof(struct ibv_mr));
             c->hca[h].mr->lkey = c->hca[h].mr->rkey = 100 + r*4+h;
             c->hca[h].gid_index = 3 + (r + h) % 3;  // per-HCA slots, as after a link flap
+            c->hca[h].max_inline_data = ROCE_MAX_INLINE_DATA;
         }
         int edge=0;
         for (int p=0; p<world; p++) {
@@ -285,7 +388,8 @@ static void run(unsigned count, uint32_t seed) {
                     for(unsigned i=0;i<bytes;i++) send[i]=pattern(r,seq,i);
                 }
                 uint32_t *ctrl=(uint32_t *)(c->region+c->ctrl_off);
-                __atomic_store_n(&ctrl[4+(seq&1)],exchange_mode?(bytes|ROCE_MODE_EXCHANGE):bytes,__ATOMIC_RELEASE);
+                uint32_t raw_nb = bytes | (exchange_mode ? ROCE_MODE_EXCHANGE : 0u) | (single_lane_mode ? ROCE_MODE_SINGLE_LANE : 0u);
+                __atomic_store_n(&ctrl[4+(seq&1)],raw_nb,__ATOMIC_RELEASE);
                 __atomic_store_n(ctrl,seq,__ATOMIC_RELEASE); active[r]=1;
             }
             if(active[r]) {
@@ -306,11 +410,17 @@ static void run(unsigned count, uint32_t seed) {
     // Wait for the final operation to be posted on every proxy before teardown.
     // GPU completion alone need not mean its own host proxy has finished.
     for(int i=0;i<1000;i++) progress();
-    if (ring4 == 0 && stripes == 2) {
+    if (ring4 == 0 && stripes == 2 && !single_lane_mode) {
         for (int r = 0; r < world; r++) {
             uint64_t lane0 = ranks[r]->hca[0].bytes_posted + ranks[r]->hca[2].bytes_posted;
             uint64_t lane1 = ranks[r]->hca[1].bytes_posted + ranks[r]->hca[3].bytes_posted;
             assert((lane0 > lane1 ? lane0 - lane1 : lane1 - lane0) <= (uint64_t)(world - 1) * 16);
+        }
+    }
+    if (single_lane_mode && stripes == 2 && !rotate) {
+        for (int r = 0; r < world; r++) {
+            assert(ranks[r]->hca[1].bytes_posted == 0);
+            if (ranks[r]->n_hca > 3) assert(ranks[r]->hca[3].bytes_posted == 0);
         }
     }
     if (ring4 == 1) {
@@ -488,6 +598,18 @@ static void placement(void) {
         assert(mask_test(fast_mask, highest_big));
         assert(resolve_proxy_cpus("dedicated", fast_mask, err, sizeof err) == 1);
         assert(mask_test(fast_mask, highest_big));
+        if (big >= 2) {
+            uint64_t m1[ROCE_CPU_WORDS], m2[ROCE_CPU_WORDS];
+            int c1 = 0, c2 = 0;
+            assert(resolve_proxy_cpus_claimed("fast", m1, &c1, err, sizeof err) == 1 && c1 == highest_big + 1);
+            assert(resolve_proxy_cpus_claimed("fast", m2, &c2, err, sizeof err) == 1 && c2 > 0 && c2 != c1);
+            assert(mask_test(m1, c1 - 1) && mask_test(m2, c2 - 1));
+            release_claimed_fast_cpu(c1);
+            release_claimed_fast_cpu(c2);
+            int c3 = 0;
+            assert(resolve_proxy_cpus_claimed("fast", m1, &c3, err, sizeof err) == 1 && c3 == highest_big + 1);
+            release_claimed_fast_cpu(c3);
+        }
     }
     if (sysconf(_SC_NPROCESSORS_CONF) >= 2) {
         assert(resolve_proxy_cpus("0-1", mask, err, sizeof err) == 2 && mask_test(mask, 0) && mask_test(mask, 1));
@@ -584,6 +706,7 @@ static void p2p_setup(uint32_t seed) {
             c->hca[h].mr = calloc(1, sizeof(struct ibv_mr));
             c->hca[h].mr->lkey = c->hca[h].mr->rkey = 200 + r * 4 + h;
             c->hca[h].gid_index = (r + h) % 6 + 2;
+            c->hca[h].max_inline_data = ROCE_MAX_INLINE_DATA;
         }
         for (int p = 0; p < world; p++) {
             if (p == r) continue;
@@ -728,12 +851,472 @@ static void p2p_failures(void) {
     p2p_cleanup();
 }
 
+struct host_op_arg {
+    int rank;
+    unsigned count;
+};
+static atomic_int host_op_done;
+
+static void *host_op_worker(void *arg) {
+    struct host_op_arg *a = (struct host_op_arg *)arg;
+    roce_ctx_t *c = ranks[a->rank];
+    for (unsigned i = 1; i <= a->count; i++) {
+        uint32_t seq = i;
+        unsigned bytes = size_at(seq);
+        int ex = (i & 1u) != 0;
+        int sl = (i & 2u) != 0;
+        uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
+        if (ex) {
+            for (int p = 0; p < world; p++) if (p != a->rank)
+                for (unsigned j = 0; j < bytes; j++) send[(size_t)p * bytes + j] = pattern_ex(a->rank, p, seq, j);
+        } else {
+            for (unsigned j = 0; j < bytes; j++) send[j] = pattern(a->rank, seq, j);
+        }
+        uint32_t raw_nb = bytes | (ex ? ROCE_MODE_EXCHANGE : 0u) | (sl ? ROCE_MODE_SINGLE_LANE : 0u);
+        assert(roce_host_op(c, seq, raw_nb, 5000000ull) == 0);
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            uint8_t *recv = c->region + c->recv_off + ((size_t)p * 2 + (seq & 1u)) * c->slot_bytes;
+            for (unsigned j = 0; j < bytes; j++)
+                assert(recv[j] == (ex ? pattern_ex(p, a->rank, seq, j) : pattern(p, seq, j)));
+        }
+    }
+    atomic_fetch_add(&host_op_done, 1);
+    return NULL;
+}
+
+static void host_op_ring4_test(void) {
+    world = 4; ring4 = 1; stripes = 2; rotate = 0; exchange_mode = 1; single_lane_mode = 0;
+    setup(0);
+    roce_set_host_wake(1);
+    roce_host_poll_busy_enter();
+    assert(roce_get_host_poll_busy() == 1);
+    for (int r = 0; r < world; r++) assert(!roce_start(ranks[r]));
+    atomic_store(&host_op_done, 0);
+    pthread_t th[4];
+    struct host_op_arg args[4];
+    for (int r = 0; r < world; r++) {
+        args[r] = (struct host_op_arg){.rank = r, .count = 200};
+        assert(pthread_create(&th[r], NULL, host_op_worker, &args[r]) == 0);
+    }
+    while (atomic_load(&host_op_done) < world) {
+        progress();
+    }
+    for (int r = 0; r < world; r++) pthread_join(th[r], NULL);
+    for (int i = 0; i < 1000; i++) progress();
+    roce_host_poll_busy_exit();
+    assert(roce_get_host_poll_busy() == 0);
+    roce_set_host_wake(0);
+    exchange_mode = 0;
+    cleanup();
+}
+
+struct cutthrough_arg { int rank; uint32_t seed; };
+static atomic_int cutthrough_done;
+static void *cutthrough_worker(void *arg) {
+    struct cutthrough_arg *a = (struct cutthrough_arg *)arg;
+    roce_ctx_t *c = ranks[a->rank];
+    const uint32_t bc_sizes[] = {163840u, 327680u, 524288u, 1048576u, 163856u, 655360u};
+    const uint32_t ex_sizes[] = {163840u, 327680u, 524288u, 262160u};
+    uint32_t seq = a->seed;
+    for (unsigned i = 0; i < 6; i++) {
+        seq++;
+        uint32_t bytes = bc_sizes[i];
+        uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
+        for (uint32_t j = 0; j < bytes; j += 16u) {
+            uint8_t v = pattern(a->rank, seq, j);
+            memset(send + j, v, 16u);
+            send[j + 15u] = (uint8_t)(v ^ (uint8_t)(j >> 4));
+        }
+        assert(roce_host_op(c, seq, bytes, 10000000ull) == 0);
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            uint8_t *recv = c->region + c->recv_off + ((size_t)p * 2 + (seq & 1u)) * c->slot_bytes;
+            for (uint32_t j = 0; j < bytes; j += 16u) {
+                uint8_t v = pattern(p, seq, j);
+                assert(recv[j] == v && recv[j + 15u] == (uint8_t)(v ^ (uint8_t)(j >> 4)));
+            }
+        }
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        seq++;
+        uint32_t bytes = ex_sizes[i];
+        uint8_t *send = c->region + c->send_off + (seq & 1u) * c->slot_bytes;
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            for (uint32_t j = 0; j < bytes; j += 16u) {
+                uint8_t v = pattern_ex(a->rank, p, seq, j);
+                memset(send + (size_t)p * bytes + j, v, 16u);
+                send[(size_t)p * bytes + j + 15u] = (uint8_t)(v ^ (uint8_t)(j >> 4));
+            }
+        }
+        assert(roce_host_op(c, seq, bytes | ROCE_MODE_EXCHANGE, 10000000ull) == 0);
+        for (int p = 0; p < world; p++) if (p != a->rank) {
+            uint8_t *recv = c->region + c->recv_off + ((size_t)p * 2 + (seq & 1u)) * c->slot_bytes;
+            for (uint32_t j = 0; j < bytes; j += 16u) {
+                uint8_t v = pattern_ex(p, a->rank, seq, j);
+                assert(recv[j] == v && recv[j + 15u] == (uint8_t)(v ^ (uint8_t)(j >> 4)));
+            }
+        }
+    }
+    atomic_fetch_add(&cutthrough_done, 1);
+    return NULL;
+}
+
+static void cutthrough_ring4_test(uint32_t seed) {
+    world = 4; ring4 = 1; stripes = 2; rotate = 0; exchange_mode = 1; single_lane_mode = 0;
+    sim_slot_bytes = 2u * 1024u * 1024u;
+    setup(seed);
+    for (int r = 0; r < world; r++) {
+        ranks[r]->last_seq = seed;
+        assert(!roce_start(ranks[r]));
+    }
+    atomic_store(&cutthrough_done, 0);
+    pthread_t th[4];
+    struct cutthrough_arg args[4];
+    for (int r = 0; r < world; r++) {
+        args[r] = (struct cutthrough_arg){.rank = r, .seed = seed};
+        assert(pthread_create(&th[r], NULL, cutthrough_worker, &args[r]) == 0);
+    }
+    while (atomic_load(&cutthrough_done) < world) {
+        progress();
+    }
+    for (int r = 0; r < world; r++) pthread_join(th[r], NULL);
+    for (int i = 0; i < 4000; i++) progress();
+    assert(cutthrough_progress_writes > 0);
+    assert(cutthrough_relay_chunks > 0);
+    exchange_mode = 0;
+    sim_slot_bytes = 4096;
+    cleanup();
+}
+
+static void mesh_progress(int is_ring4) {
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 16; i++) {
+        int r = random_u32() % 4;
+        roce_mesh_t *m = mesh_ranks[r];
+        if (is_ring4) {
+            int dir = random_u32() % 2;
+            int which = random_u32() % 5;
+            if (which == 0) deliver(m->dir_direct_qp[dir][0]);
+            else if (which == 1) deliver(m->dir_direct_qp[dir][1]);
+            else if (which == 2) deliver(m->dir_relay_hop1_qp[dir]);
+            else if (which == 3) deliver(m->dir_relay_hop2_qp[dir]);
+            else deliver(m->dir_ctrl_qp[dir]);
+        } else {
+            int p = random_u32() % 4;
+            if (p == r) continue;
+            int which = random_u32() % 3;
+            if (which == 0) deliver(m->sw_direct_qp[p][0]);
+            else if (which == 1) deliver(m->sw_direct_qp[p][1]);
+            else deliver(m->sw_ctrl_qp[p]);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+static atomic_int mesh_prog_stop;
+static int mesh_prog_ring4;
+static void *mesh_progress_thread(void *arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&mesh_prog_stop, memory_order_acquire)) {
+        mesh_progress(mesh_prog_ring4);
+        usleep(50);
+    }
+    return NULL;
+}
+
+static void mesh_run_test(int is_ring4) {
+    mesh_mode = 1;
+    const size_t slab_sz = 16u * 1024u * 1024u;
+    uint8_t *slabs[4];
+    roce_mesh_blob_t blobs[4];
+    for (int r = 0; r < 4; r++) {
+        assert(posix_memalign((void **)&slabs[r], 4096, slab_sz) == 0);
+        memset(slabs[r], 0, slab_sz);
+        roce_mesh_t *m = mesh_ranks[r] = calloc(1, sizeof(*m));
+        m->rank = r;
+        m->world = 4;
+        m->ring4 = is_ring4;
+        m->n_hca = is_ring4 ? 4 : 2;
+        m->n_stripes = 2;
+        m->slab_ptr = slabs[r];
+        m->slab_bytes = slab_sz;
+        m->dir_peer[0] = (r + 1) & 3;
+        m->dir_peer[1] = (r + 3) & 3;
+        m->ctrl_rx_off = 0u;
+        m->ctrl_tx_off = m->ctrl_rx_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
+        m->ctrl_fwd_off = m->ctrl_tx_off + 3u * ROCE_MESH_CTRL_SLOT_BYTES;
+        size_t off = m->ctrl_fwd_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
+        if (is_ring4) {
+            size_t desc_bytes = (2u * (size_t)ROCE_MESH_RELAY_SLOTS * sizeof(roce_mesh_relay_desc_t) + 4095u) & ~(size_t)4095u;
+            m->relay_desc_off = off; off += desc_bytes;
+            m->relay_credit_off = off; off += 4096u;
+            m->relay_data_off = off;
+            off += 2u * (size_t)ROCE_MESH_RELAY_SLOTS * ROCE_MESH_RELAY_CHUNK;
+        }
+        m->aux_bytes = off;
+        assert(posix_memalign((void **)&m->aux_buf, 4096, m->aux_bytes) == 0);
+        memset(m->aux_buf, 0, m->aux_bytes);
+
+        memset(&blobs[r], 0, sizeof(blobs[r]));
+        blobs[r].abi = ROCE_MESH_ABI_VERSION;
+        blobs[r].world = 4;
+        blobs[r].rank = (uint32_t)r;
+        blobs[r].ring4 = (uint32_t)is_ring4;
+        blobs[r].slab_addr = (uint64_t)(uintptr_t)m->slab_ptr;
+        blobs[r].slab_bytes = m->slab_bytes;
+        blobs[r].aux_addr = (uint64_t)(uintptr_t)m->aux_buf;
+        blobs[r].aux_bytes = m->aux_bytes;
+        blobs[r].n_hca = (uint8_t)m->n_hca;
+        blobs[r].n_stripes = (uint8_t)m->n_stripes;
+        for (int h = 0; h < m->n_hca; h++) {
+            m->hca[h].slab_mr = calloc(1, sizeof(struct ibv_mr));
+            m->hca[h].aux_mr = calloc(1, sizeof(struct ibv_mr));
+            m->hca[h].slab_mr->lkey = m->hca[h].slab_mr->rkey = (uint32_t)(500 + r * 8 + h);
+            m->hca[h].aux_mr->lkey = m->hca[h].aux_mr->rkey = (uint32_t)(700 + r * 8 + h);
+            m->hca[h].gid_index = 3 + h;
+            m->hca[h].mtu = IBV_MTU_4096;
+            m->hca[h].max_inline_data = ROCE_MAX_INLINE_DATA;
+            blobs[r].slab_rkey[h] = m->hca[h].slab_mr->rkey;
+            blobs[r].aux_rkey[h] = m->hca[h].aux_mr->rkey;
+            blobs[r].mtu[h] = IBV_MTU_4096;
+        }
+        uint32_t qpn = (uint32_t)(1000 + r * 64);
+        if (is_ring4) {
+            for (int dir = 0; dir < 2; dir++) {
+                int nb = m->dir_peer[dir];
+                for (int rl = 0; rl < 2; rl++) {
+                    int h = dir * 2 + rl;
+                    m->dir_hca[dir][rl] = h;
+                    blobs[r].dir_hca[dir][rl] = (uint8_t)h;
+                    m->dir_direct_cq[dir][rl] = calloc(1, sizeof(struct ibv_cq));
+                    struct ibv_qp *q = m->dir_direct_qp[dir][rl] = calloc(1, sizeof(*q));
+                    q->source = r; q->dest = nb; q->hca = h; q->cq = m->dir_direct_cq[dir][rl]; q->qp_num = qpn++;
+                    blobs[r].dir_direct_qpn[dir][rl] = q->qp_num;
+                }
+                int h0 = m->dir_hca[dir][0];
+                int h1 = m->dir_hca[dir][1];
+                m->dir_relay_hop1_cq[dir] = calloc(1, sizeof(struct ibv_cq));
+                struct ibv_qp *q1 = m->dir_relay_hop1_qp[dir] = calloc(1, sizeof(*q1));
+                q1->source = r; q1->dest = nb; q1->hca = h0; q1->cq = m->dir_relay_hop1_cq[dir]; q1->qp_num = qpn++;
+                blobs[r].dir_relay_hop1_qpn[dir] = q1->qp_num;
+
+                m->dir_relay_hop2_cq[dir] = calloc(1, sizeof(struct ibv_cq));
+                struct ibv_qp *q2 = m->dir_relay_hop2_qp[dir] = calloc(1, sizeof(*q2));
+                q2->source = r; q2->dest = nb; q2->hca = h1; q2->cq = m->dir_relay_hop2_cq[dir]; q2->qp_num = qpn++;
+                blobs[r].dir_relay_hop2_qpn[dir] = q2->qp_num;
+
+                m->dir_ctrl_cq[dir] = calloc(1, sizeof(struct ibv_cq));
+                struct ibv_qp *qc = m->dir_ctrl_qp[dir] = calloc(1, sizeof(*qc));
+                qc->source = r; qc->dest = nb; qc->hca = h0; qc->cq = m->dir_ctrl_cq[dir]; qc->qp_num = qpn++;
+                blobs[r].dir_ctrl_qpn[dir] = qc->qp_num;
+            }
+        } else {
+            for (int p = 0; p < 4; p++) {
+                if (p == r) continue;
+                for (int rl = 0; rl < 2; rl++) {
+                    m->sw_hca[p][rl] = rl;
+                    blobs[r].sw_hca[p][rl] = (uint8_t)rl;
+                    m->sw_direct_cq[p][rl] = calloc(1, sizeof(struct ibv_cq));
+                    struct ibv_qp *q = m->sw_direct_qp[p][rl] = calloc(1, sizeof(*q));
+                    q->source = r; q->dest = p; q->hca = rl; q->cq = m->sw_direct_cq[p][rl]; q->qp_num = qpn++;
+                    blobs[r].sw_direct_qpn[p][rl] = q->qp_num;
+                }
+                m->sw_ctrl_cq[p] = calloc(1, sizeof(struct ibv_cq));
+                struct ibv_qp *qc = m->sw_ctrl_qp[p] = calloc(1, sizeof(*qc));
+                qc->source = r; qc->dest = p; qc->hca = 0; qc->cq = m->sw_ctrl_cq[p]; qc->qp_num = qpn++;
+                blobs[r].sw_ctrl_qpn[p] = qc->qp_num;
+            }
+        }
+    }
+    for (int r = 0; r < 4; r++) {
+        assert(roce_mesh_connect(mesh_ranks[r], blobs, sizeof(blobs)) == 0);
+        assert(roce_mesh_start(mesh_ranks[r]) == 0);
+    }
+
+    /* 1. Exercise direct + 2-hop relay across 0 B, 64 B, 256 B, 64 KiB, and 2.5 MiB (multi-chunk credit wrap). */
+    const size_t test_sizes[] = {0u, 64u, 256u, 65536u, 2560u * 1024u};
+    const size_t flag_base = 15u * 1024u * 1024u;
+    const size_t rx_stride = 3u * 1024u * 1024u;
+    uint64_t seq = 1u;
+    for (int rep = 0; rep < 3; rep++) {
+        for (size_t si = 0; si < sizeof(test_sizes) / sizeof(test_sizes[0]); si++) {
+            size_t sz = test_sizes[si];
+            for (int r = 0; r < 4; r++) {
+                for (size_t j = 0; j < sz; j++) slabs[r][j] = (uint8_t)((r * 37u + seq * 13u + j) & 0xFFu);
+            }
+            for (int r = 0; r < 4; r++) {
+                for (int p = 0; p < 4; p++) {
+                    if (p == r) continue;
+                    int dual = (sz >= 65536u);
+                    size_t half = dual ? (sz / 2u) : sz;
+                    size_t rx_off = 3u * 1024u * 1024u + (size_t)r * rx_stride;
+                    size_t f0 = flag_base + ((size_t)r * 2u + 0u) * 64u;
+                    size_t f1 = flag_base + ((size_t)r * 2u + 1u) * 64u;
+                    uint64_t wid0 = ((uint64_t)0 << 60) | seq;
+                    uint64_t wid1 = ((uint64_t)1 << 60) | seq;
+                    assert(roce_mesh_post_direct_write(mesh_ranks[r], p, 0u, 0u, rx_off, half, f0, seq, wid0) == 0);
+                    if (dual) {
+                        assert(roce_mesh_post_direct_write(mesh_ranks[r], p, 1u, half, rx_off + half, sz - half, f1, seq, wid1) == 0);
+                    }
+                }
+            }
+            int done_flags = 0, done_cqes = 0;
+            int need_flags = 0, need_cqes = 0;
+            int dual = (sz >= 65536u);
+            need_flags = 4 * 3 * (dual ? 2 : 1);
+            need_cqes = need_flags;
+            int cq_got[4][4][2];
+            memset(cq_got, 0, sizeof(cq_got));
+            while (done_flags < need_flags || done_cqes < need_cqes) {
+                mesh_progress(is_ring4);
+                done_flags = 0;
+                for (int dst = 0; dst < 4; dst++) {
+                    for (int src = 0; src < 4; src++) {
+                        if (src == dst) continue;
+                        uint64_t *pf0 = (uint64_t *)(slabs[dst] + flag_base + ((size_t)src * 2u + 0u) * 64u);
+                        uint64_t *pf1 = (uint64_t *)(slabs[dst] + flag_base + ((size_t)src * 2u + 1u) * 64u);
+                        if (__atomic_load_n(pf0, __ATOMIC_ACQUIRE) == seq) done_flags++;
+                        if (dual && __atomic_load_n(pf1, __ATOMIC_ACQUIRE) == seq) done_flags++;
+                    }
+                }
+                for (int r = 0; r < 4; r++) {
+                    for (int p = 0; p < 4; p++) {
+                        if (p == r) continue;
+                        for (int rl = 0; rl < (dual ? 2 : 1); rl++) {
+                            if (cq_got[r][p][rl]) continue;
+                            uint64_t wids[8];
+                            int n = roce_mesh_poll_direct_send_cq(mesh_ranks[r], p, (uint32_t)rl, wids, 8);
+                            assert(n >= 0);
+                            for (int k = 0; k < n; k++) {
+                                assert(wids[k] == (((uint64_t)rl << 60) | seq));
+                                cq_got[r][p][rl] = 1;
+                                done_cqes++;
+                            }
+                        }
+                    }
+                }
+            }
+            for (int dst = 0; dst < 4; dst++) {
+                for (int src = 0; src < 4; src++) {
+                    if (src == dst) continue;
+                    uint8_t *rx = slabs[dst] + 3u * 1024u * 1024u + (size_t)src * rx_stride;
+                    for (size_t j = 0; j < sz; j++) {
+                        uint8_t exp = (uint8_t)((src * 37u + seq * 13u + j) & 0xFFu);
+                        assert(rx[j] == exp);
+                    }
+                }
+            }
+            for (int k = 0; k < 64; k++) mesh_progress(is_ring4);
+            seq++;
+        }
+    }
+
+    /* 2. Exercise RDMA control broadcast (rank 0 -> 1, 2, 3) across 80 packets (wrapping 64-slot ring). */
+    for (uint32_t cseq = 0; cseq < 80u; cseq++) {
+        size_t clen = (cseq & 1u) ? 64u : 1536u;
+        uint8_t pkt[1536];
+        for (size_t j = 0; j < clen; j++) pkt[j] = (uint8_t)((cseq * 29u + j * 3u) & 0xFFu);
+        for (int p = 1; p < 4; p++) {
+            assert(roce_mesh_post_ctrl_send(mesh_ranks[0], p, pkt, clen, cseq) == 0);
+        }
+        int recvd[4] = {1, 0, 0, 0};
+        while (!recvd[1] || !recvd[2] || !recvd[3]) {
+            mesh_progress(is_ring4);
+            for (int p = 1; p < 4; p++) {
+                if (recvd[p]) continue;
+                const uint8_t *out_p = NULL;
+                size_t out_n = 0;
+                int rc = roce_mesh_try_poll_ctrl_recv(mesh_ranks[p], cseq, &out_p, &out_n);
+                assert(rc >= 0);
+                if (rc == 1) {
+                    assert(out_n == clen);
+                    assert(memcmp(out_p, pkt, clen) == 0);
+                    recvd[p] = 1;
+                }
+            }
+        }
+        for (int p = 1; p < 4; p++) {
+            /* Drain rank 0 send CQ */
+            for (int k = 0; k < 20; k++) mesh_progress(is_ring4);
+            assert(roce_mesh_wait_ctrl_send(mesh_ranks[0], p, cseq, 5000) == 0);
+        }
+    }
+
+    /* 3. Credit-window backpressure stress (ring4: >32 chunks > 16 relay slots in flight). */
+    if (is_ring4) {
+        mesh_prog_ring4 = 1;
+        atomic_store_explicit(&mesh_prog_stop, 0, memory_order_release);
+        pthread_t pth;
+        assert(pthread_create(&pth, NULL, mesh_progress_thread, NULL) == 0);
+        const size_t big_sz = 2560u * 1024u; /* 2.5 MiB -> 3 chunks per rail */
+        const uint64_t start_seq = seq;
+        for (int burst = 0; burst < 10; burst++) { /* 30 chunks > 16 slots per dir! */
+            for (int r = 0; r < 4; r++) {
+                int opp = r ^ 2;
+                size_t rx_off = 3u * 1024u * 1024u + (size_t)r * rx_stride;
+                size_t f0 = flag_base + ((size_t)r * 2u + 0u) * 64u;
+                size_t f1 = flag_base + ((size_t)r * 2u + 1u) * 64u;
+                assert(roce_mesh_post_direct_write(mesh_ranks[r], opp, 0u, 0u, rx_off, big_sz / 2u, f0, seq, seq) == 0);
+                assert(roce_mesh_post_direct_write(mesh_ranks[r], opp, 1u, big_sz / 2u, rx_off + big_sz / 2u, big_sz / 2u, f1, seq, seq) == 0);
+            }
+            seq++;
+        }
+        uint64_t target_seq = seq - 1u;
+        for (;;) {
+            int ok = 1;
+            for (int r = 0; r < 4; r++) {
+                int opp = r ^ 2;
+                uint64_t *pf0 = (uint64_t *)(slabs[r] + flag_base + ((size_t)opp * 2u + 0u) * 64u);
+                uint64_t *pf1 = (uint64_t *)(slabs[r] + flag_base + ((size_t)opp * 2u + 1u) * 64u);
+                if (__atomic_load_n(pf0, __ATOMIC_ACQUIRE) != target_seq ||
+                    __atomic_load_n(pf1, __ATOMIC_ACQUIRE) != target_seq) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) break;
+            usleep(100);
+        }
+        for (int r = 0; r < 4; r++) {
+            int opp = r ^ 2;
+            for (uint32_t rl = 0; rl < 2; rl++) {
+                int got = 0;
+                while (got < 10) {
+                    uint64_t wids[16];
+                    int n = roce_mesh_poll_direct_send_cq(mesh_ranks[r], opp, rl, wids, 16);
+                    assert(n >= 0);
+                    for (int k = 0; k < n; k++) {
+                        assert(wids[k] == start_seq + (uint64_t)got);
+                        got++;
+                    }
+                    if (got < 10) usleep(50);
+                }
+            }
+        }
+        atomic_store_explicit(&mesh_prog_stop, 1, memory_order_release);
+        pthread_join(pth, NULL);
+    }
+
+    for (int r = 0; r < 4; r++) {
+        assert(!roce_mesh_failed(mesh_ranks[r]));
+        roce_mesh_stop(mesh_ranks[r]);
+    }
+    for (int k = 0; k < 256; k++) mesh_progress(is_ring4);
+    for (int r = 0; r < 4; r++) {
+        roce_mesh_destroy(mesh_ranks[r]);
+        mesh_ranks[r] = NULL;
+        free(slabs[r]);
+    }
+    mesh_mode = 0;
+}
+
 int main(void) {
     for(stripes=1;stripes<=2;stripes++) {
         world=3;ring4=0;run(1000,0);
         exchange_mode=1;run(500,0);exchange_mode=0;
+        single_lane_mode=1;run(500,0);exchange_mode=1;run(300,0);exchange_mode=0;single_lane_mode=0;
         world=4;ring4=1;run(3000,0);run(1000,UINT32_MAX-100);
         exchange_mode=1;run(1000,0);run(500,UINT32_MAX-100);exchange_mode=0;
+        single_lane_mode=1;run(1000,0);exchange_mode=1;run(500,0);exchange_mode=0;single_lane_mode=0;
         failures(); independent_directions();
         world=4;ring4=2;run(3000,0);run(1000,UINT32_MAX-100);
         exchange_mode=1;run(500,0);exchange_mode=0;
@@ -747,9 +1330,15 @@ int main(void) {
         world=4;p2p_run(200,0);p2p_run(100,UINT32_MAX-100);
     }
     p2p_failures();
+    host_op_ring4_test();
+    cutthrough_ring4_test(0);
+    cutthrough_ring4_test(UINT32_MAX - 4u);
+    mesh_run_test(1);
+    mesh_run_test(0);
     placement();
     gid_selection();
-    printf("PASS: direct3/ring4/mesh4, 1/2/4 paths, 31000 collectives, broadcast+exchange, p2p credit ring (w2/w4/wrap), bidirectional byte balance, independent directions, no duplicate packs, wrap, delayed DMA, stop/errors, thread placement, GID selection by address (%llu writes)\n", (unsigned long long)messages);
+    assert(inline_payloads > 0);
+    printf("PASS: direct3/ring4/mesh4, 1/2/4 paths, single-lane+inline(%llu), cutthrough(%llu/%llu), host-op+futex, broadcast+exchange, p2p credit ring, bidirectional byte balance, independent directions, no duplicate packs, wrap, delayed DMA, stop/errors, thread placement, GID selection by address (%llu writes)\n", (unsigned long long)inline_payloads, (unsigned long long)cutthrough_progress_writes, (unsigned long long)cutthrough_relay_chunks, (unsigned long long)messages);
 }
 
 /* Setup/teardown stubs. Contexts are supplied by setup; no fake successful NIC discovery. */
@@ -769,7 +1358,7 @@ struct ibv_pd *ibv_alloc_pd(struct ibv_context *c) {(void)c;return NULL;}
 struct ibv_mr *ibv_reg_mr(struct ibv_pd *p,void *a,size_t n,int f) {(void)p;(void)a;(void)n;(void)f;return NULL;}
 struct ibv_cq *ibv_create_cq(struct ibv_context *c,int n,void *a,void *b,int v) {(void)c;(void)n;(void)a;(void)b;(void)v;return NULL;}
 struct ibv_qp *ibv_create_qp(struct ibv_pd *p,struct ibv_qp_init_attr *a) {(void)p;(void)a;return NULL;}
-int ibv_modify_qp(struct ibv_qp *q,struct ibv_qp_attr *a,int f) {(void)f;assert(q); if(a->qp_state==IBV_QPS_RTR) {assert(a->dest_qp_num); if (p2p_mode) { assert(a->ah_attr.grh.flow_label == 0); assert(a->ah_attr.grh.sgid_index == p2p_ranks[q->source]->hca[q->hca].gid_index); } else { assert(a->ah_attr.grh.flow_label == ((ring4 == 2 && q->dest == (q->source+2)%4) ? 16383 : 0)); assert(a->ah_attr.grh.sgid_index == ranks[q->source]->hca[q->hca].gid_index); }} return 0;}
+int ibv_modify_qp(struct ibv_qp *q,struct ibv_qp_attr *a,int f) {(void)f;assert(q); if(a->qp_state==IBV_QPS_RTR) {assert(a->dest_qp_num); if (mesh_mode) { assert(a->ah_attr.grh.flow_label == 0); assert(a->ah_attr.grh.sgid_index == mesh_ranks[q->source]->hca[q->hca].gid_index); } else if (p2p_mode) { assert(a->ah_attr.grh.flow_label == 0); assert(a->ah_attr.grh.sgid_index == p2p_ranks[q->source]->hca[q->hca].gid_index); } else { assert(a->ah_attr.grh.flow_label == ((ring4 == 2 && q->dest == (q->source+2)%4) ? 16383 : 0)); assert(a->ah_attr.grh.sgid_index == ranks[q->source]->hca[q->hca].gid_index); }} return 0;}
 int ibv_destroy_qp(struct ibv_qp *p) {free(p);return 0;}
 int ibv_destroy_cq(struct ibv_cq *p) {free(p);return 0;}
 int ibv_dereg_mr(struct ibv_mr *p) {free(p);return 0;}

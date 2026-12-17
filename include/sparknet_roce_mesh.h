@@ -1,0 +1,128 @@
+#ifndef SPARKNET_ROCE_MESH_H
+#define SPARKNET_ROCE_MESH_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Direct-MR 4-node RoCE mesh with 1-hop direct neighbor RDMA, 2-hop cut-through
+ * 128 KiB pipelined dual-path relay for switchless tp4-ring (ring4=1), switched
+ * K4 direct mode (ring4=0), and an RDMA control broadcast channel (rank 0 -> 1..3).
+ */
+#define SPARKNET_ROCE_MESH_ABI_VERSION 1
+#define SPARKNET_ROCE_MESH_WORLD 4
+#define SPARKNET_ROCE_MESH_RELAY_SLOTS 64
+#define SPARKNET_ROCE_MESH_RELAY_CHUNK (256u * 1024u)
+#define SPARKNET_ROCE_MESH_CTRL_SLOTS 64
+#define SPARKNET_ROCE_MESH_CTRL_SLOT_BYTES 4096u
+#define SPARKNET_ROCE_MESH_CTRL_MAX_PAYLOAD 4080u
+
+typedef struct roce_mesh roce_mesh_t;
+
+int roce_mesh_abi_version(void);
+int roce_mesh_blob_size(void);
+
+/* Create a Direct-MR mesh on caller's already-allocated GPU-visible slab.
+ *
+ * hca_names: n_hca local RDMA device names (e.g. ["rocep1s0f0", "roceP2p1s0f0"]).
+ * gid_networks / gid_prefixes: per-HCA IPv4 subnet filter for RoCE v2 GID lookup
+ *   (host byte order network + prefix length; 0/0 matches any single IPv4 RoCE v2 GID).
+ * route_hca: flat [world * n_stripes] local HCA index for each peer and rail
+ *   (-1 / 0xff for self or ring4 opposite peer). n_stripes is 1 or 2; for
+ *   ring4=1 with n_stripes=2 (dual-PCIe-lane ConnectX-7 ports), direct rail 0
+ *   and relay hop-1 use lane 0 while direct rail 1 and relay hop-2 use lane 1,
+ *   saturating both 100G PCIe lanes (200 Gb/s per neighbor, 400 Gb/s per node).
+ * out_blob: receives this rank's exchange blob (roce_mesh_blob_size() bytes).
+ */
+roce_mesh_t *roce_mesh_create(
+    int rank,
+    int world,
+    int ring4,
+    void *slab_ptr,
+    size_t slab_bytes,
+    int n_hca,
+    const char *const *hca_names,
+    const uint32_t *gid_networks,
+    const int *gid_prefixes,
+    int n_stripes,
+    const int *route_hca,
+    int traffic_class,
+    void *out_blob,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Connect all QPs from the gathered [world * roce_mesh_blob_size()] blobs. */
+int roce_mesh_connect(roce_mesh_t *m, const void *all_blobs, size_t blobs_bytes);
+
+/* Start the 2-hop relay thread (no-op when ring4 == 0). */
+int roce_mesh_start(roce_mesh_t *m);
+void roce_mesh_stop(roce_mesh_t *m);
+void roce_mesh_destroy(roce_mesh_t *m);
+
+/* Direct-MR RDMA write from local slab + inline 8-byte flag into remote slab.
+ * On ring4=1:
+ *   - CW/CCW neighbors use 1-hop direct RDMA write on direct_qp[dir][rail & 1].
+ *   - Opposite rank (rank ^ 2) uses 2-hop cut-through 512 KiB pipelined relay:
+ *     rail 0 via CW neighbor, rail 1 via CCW neighbor.
+ * On ring4=0: all peers use 1-hop direct RDMA write on direct_qp[peer][rail & 1].
+ * Returns 0 on success, -1 on error (see roce_mesh_error).
+ */
+int roce_mesh_post_direct_write(
+    roce_mesh_t *m,
+    int peer_rank,
+    uint32_t rail,
+    size_t local_data_off,
+    size_t remote_data_off,
+    size_t data_bytes,
+    size_t remote_flag_off,
+    uint64_t flag_val,
+    uint64_t wr_id
+);
+
+/* Poll completed caller wr_ids for (peer_rank, rail). Returns count >= 0, or -1 on error. */
+int roce_mesh_poll_direct_send_cq(
+    roce_mesh_t *m,
+    int peer_rank,
+    uint32_t rail,
+    uint64_t *wr_ids_out,
+    int max_cqes
+);
+
+/* RDMA control broadcast (rank 0 -> workers 1..3; 1-hop to CW/CCW, 2-hop via CW to rank 2).
+ * Uses pure RDMA_WRITE + 8-byte inline trailer (no recv WQEs required).
+ */
+int roce_mesh_post_ctrl_send(
+    roce_mesh_t *m,
+    int peer_rank,
+    const void *data,
+    size_t nbytes,
+    uint32_t seq
+);
+int roce_mesh_wait_ctrl_send(
+    roce_mesh_t *m,
+    int peer_rank,
+    uint32_t seq,
+    int timeout_ms
+);
+/* Returns 1 if packet for expected_seq arrived, 0 if not yet, -1 on error. */
+int roce_mesh_try_poll_ctrl_recv(
+    roce_mesh_t *m,
+    uint32_t expected_seq,
+    const uint8_t **data_out,
+    size_t *len_out
+);
+
+int roce_mesh_is_ring4(const roce_mesh_t *m);
+int roce_mesh_failed(const roce_mesh_t *m);
+const char *roce_mesh_error(const roce_mesh_t *m);
+uint64_t roce_mesh_stat(const roce_mesh_t *m, int which);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SPARKNET_ROCE_MESH_H */

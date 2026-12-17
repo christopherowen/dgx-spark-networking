@@ -15,7 +15,7 @@ import logging
 import time
 from typing import Callable
 
-from ._device import PACK_BYTES, render_source
+from ._device import PACK_BYTES, default_single_lane_max_bytes, render_source
 from ._freeze import raise_if_kernel_resolution_frozen
 from ._kernels import Launch
 from ._oneshot_tilelang import _lanes, _pass_configs, _resident_blocks
@@ -45,6 +45,8 @@ def _build(
         flag_stride=flag_stride,
         hca_count=lanes,
         neighbor_lanes=neighbor_lanes,
+        ring4=ring4,
+        single_lane_max_bytes=default_single_lane_max_bytes(hca_count, ring4),
     )
     resident = _resident_blocks(threads)
     pack_words = PACK_BYTES // 4
@@ -178,6 +180,7 @@ def _build(
                         ),
                         T.address_of(counters[rung_index]),
                         T.address_of(counters[arrival_index]),
+                        T.cast(cur_packs * PACK_BYTES, T.uint32),
                         dtype="handle",
                     )
                     T.sync_threads()

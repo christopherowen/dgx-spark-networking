@@ -50,6 +50,16 @@ takes per-HCA subnets instead of the index. The index becomes per HCA in the
 queue-pair address vector. The wire layout, the geometry handshake and ABI 10
 are unchanged (the blob always carried the GID itself).
 
+0.6.x proxy additions (ABI 10 unchanged): event-driven futex idle parking and
+poll-busy prefill mode (`SPARKNET_ROCE_HOST_WAKE`, `roce_wake_all`,
+`roce_host_busy_*`, `roce_host_poll_busy_*`), inline payload RDMA writes up to
+256 bytes (`ROCE_MAX_INLINE_DATA`), configurable QP timeout
+(`SPARKNET_ROCE_QP_TIMEOUT`) and optional `SCHED_FIFO` proxy priority
+(`SPARKNET_ROCE_PROXY_RT_PRIO`), opt-in single-lane small-message doorbell mode
+(`ROCE_MODE_SINGLE_LANE`), synchronous host collective helper (`roce_host_op`),
+and standalone C/CUDA headers (`include/sparknet_roce_proxy.h`,
+`include/sparknet_roce_device.cuh`) plus `make lib`.
+
 Not carried: the relay streaming and progress-window patches (0012 to 0014,
 measured slower), the mesh4 host marker and TC tooling (not recommended),
 the b12x preparation session.
