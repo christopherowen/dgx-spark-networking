@@ -83,6 +83,7 @@ class SparknetOneShotAllReduce:
         self.rank = dist.get_rank(group=group)
         self.world_size = dist.get_world_size(group=group)
         self._runtime = None
+        self.direct_mesh = None
         self._announced = False
         self._announced_gather = False
         self._announced_reduce_scatter = False
@@ -97,12 +98,14 @@ class SparknetOneShotAllReduce:
             logger.info("one-shot collectives skipped: group is single-node.")
             return
 
+        mesh_mb_raw = os.environ.get("SPARKNET_ROCE_DIRECT_MESH_MB", "0").strip()
+        mesh_mb = int(mesh_mb_raw) if mesh_mb_raw else 0
         # Vote before the collective constructor so a rank that cannot take
         # part fails initialization on every rank instead of leaving peers in
         # the runtime's setup exchange. The parsed limits travel with the vote.
         reason, limits = self._local_capability()
-        if not nccl_available:
-            reason = "one-shot policy requires an available NCCL communicator"
+        if not nccl_available and mesh_mb <= 0:
+            reason = "one-shot policy requires an available NCCL communicator or DirectMesh"
         verdict = self._exchange_vote(reason, limits)
         if verdict is not None:
             raise RuntimeError(f"one-shot policy unavailable: {verdict}")
@@ -123,17 +126,26 @@ class SparknetOneShotAllReduce:
                 exchange_group=group, device=device, max_size=max_size, max_gather_bytes=max_gather,
             )
             self._runtime.prepare((torch.float16, torch.bfloat16, torch.float32), padded_gather=True)
+            if mesh_mb > 0 and 2 <= self.world_size <= 8:
+                self.direct_mesh = oneshot.DirectMesh(
+                    group=group,
+                    slab_bytes=mesh_mb * 1024 * 1024,
+                    device=device,
+                )
         except Exception as exc:  # noqa: BLE001 - the runtime already coordinated ranks
+            if self.direct_mesh is not None:
+                self.direct_mesh.close()
+                self.direct_mesh = None
             raise RuntimeError("one-shot policy initialization failed") from exc
         self.disabled = False
         if self.rank == 0:
             logger.info(
                 "Using one-shot RoCE collectives: world=%d, topology=%s, hcas=%s, "
                 "all-reduce dispatch <=%d bytes, registered all-reduce capacity=%d bytes, "
-                "all-gather input shard <=%d bytes. NCCL handles ineligible inputs and "
-                "reduce-scatter; backend failures are fatal.",
+                "all-gather input shard <=%d bytes, direct_mesh=%d MiB. Backend failures are fatal.",
                 self.world_size, self._runtime.topology, ",".join(self._runtime.hca_names),
                 self.all_reduce_max_bytes, self.all_reduce_capacity_bytes, self.all_gather_max_bytes,
+                mesh_mb if self.direct_mesh is not None else 0,
             )
 
     def _local_capability(self) -> tuple[str | None, tuple[int, int] | None]:
@@ -184,27 +196,53 @@ class SparknetOneShotAllReduce:
     def check_health(self) -> None:
         if not self.disabled and self._runtime is not None:
             self._runtime.check_health()
+        if not self.disabled and self.direct_mesh is not None and self.direct_mesh.failed:
+            raise RuntimeError(f"DirectMesh collective failed: {self.direct_mesh.error()}")
 
     def failure(self) -> str | None:
         """The runtime's failure report, or None. After a CUDA error, it says
         whether a collective stopped the GPU and which peer it waited for."""
         if self.disabled or self._runtime is None:
             return None
-        return self._runtime.failure()
+        err = self._runtime.failure()
+        if err is not None:
+            return err
+        if self.direct_mesh is not None and self.direct_mesh.failed:
+            return f"DirectMesh: {self.direct_mesh.error()}"
+        return None
+
+    def _can_use_direct_mesh(self, inp: torch.Tensor) -> bool:
+        return (
+            not self.disabled
+            and self.direct_mesh is not None
+            and not self.direct_mesh.failed
+            and inp.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        )
 
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
-        return not self.disabled and self._runtime.should_allreduce(inp)
+        if self.disabled:
+            return False
+        if self._runtime.should_allreduce(inp):
+            return True
+        return self._can_use_direct_mesh(inp)
 
     def custom_all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
-        if not self.should_custom_ar(inp):
+        if self.disabled:
             return None
-        if not self._announced:
-            self._announced = True
-            log = logger.info if self.rank == 0 else logger.debug
-            log("one-shot all-reduce is live: first routed all-reduce is %d bytes (%s); dispatch limit=%d bytes, registered capacity=%d bytes.",
-                inp.numel() * inp.element_size(), str(inp.dtype).replace("torch.", ""),
-                self.all_reduce_max_bytes, self.all_reduce_capacity_bytes)
-        return self._runtime.all_reduce(inp)
+        if self._runtime.should_allreduce(inp):
+            if not self._announced:
+                self._announced = True
+                log = logger.info if self.rank == 0 else logger.debug
+                log("one-shot all-reduce is live: first routed all-reduce is %d bytes (%s); dispatch limit=%d bytes, registered capacity=%d bytes.",
+                    inp.numel() * inp.element_size(), str(inp.dtype).replace("torch.", ""),
+                    self.all_reduce_max_bytes, self.all_reduce_capacity_bytes)
+            return self._runtime.all_reduce(inp)
+        if self._can_use_direct_mesh(inp):
+            out = inp.clone()
+            self.direct_mesh.all_reduce_into(out)
+            return out
+        return None
 
     def _max_collective_bytes(self) -> int:
         val = os.environ.get("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES")
@@ -213,66 +251,124 @@ class SparknetOneShotAllReduce:
         return 64 * 1024 * 1024
 
     def should_all_gather(self, inp: torch.Tensor, dim: int) -> bool:
+        if self.disabled:
+            return False
         sliced = os.environ.get("SPARKNET_ROCE_SLICED_ALLGATHER", "1") != "0"
-        return (
-            not self.disabled
-            and self.world_size * inp.numel() * inp.element_size() <= self._max_collective_bytes()
+        if (
+            self.world_size * inp.numel() * inp.element_size() <= self._max_collective_bytes()
             and self._runtime.should_all_gather(inp, dim, sliced=sliced)
-        )
+        ):
+            return True
+        return self._can_use_direct_mesh(inp)
 
     def all_gather(self, inp: torch.Tensor, dim: int) -> torch.Tensor:
-        if not self._announced_gather:
-            self._announced_gather = True
-            log = logger.info if self.rank == 0 else logger.debug
-            log("one-shot all-gather is live: first routed shard is %s %s along dim %d; input shard dispatch limit=%d bytes.",
-                tuple(inp.shape), str(inp.dtype).replace("torch.", ""), dim, self.all_gather_max_bytes)
         sliced = os.environ.get("SPARKNET_ROCE_SLICED_ALLGATHER", "1") != "0"
-        return self._runtime.all_gather(inp, dim=dim, sliced=sliced)
+        if (
+            self.world_size * inp.numel() * inp.element_size() <= self._max_collective_bytes()
+            and self._runtime.should_all_gather(inp, dim, sliced=sliced)
+        ):
+            if not self._announced_gather:
+                self._announced_gather = True
+                log = logger.info if self.rank == 0 else logger.debug
+                log("one-shot all-gather is live: first routed shard is %s %s along dim %d; input shard dispatch limit=%d bytes.",
+                    tuple(inp.shape), str(inp.dtype).replace("torch.", ""), dim, self.all_gather_max_bytes)
+            return self._runtime.all_gather(inp, dim=dim, sliced=sliced)
+        assert self.direct_mesh is not None
+        d = dim if dim >= 0 else inp.ndim + dim
+        if d == 0:
+            out = torch.empty((self.world_size * inp.shape[0], *inp.shape[1:]), dtype=inp.dtype, device=inp.device)
+            self.direct_mesh.all_gather_into(out, inp)
+            return out
+        inp_m = inp.movedim(d, 0).contiguous()
+        out_m = torch.empty((self.world_size * inp_m.shape[0], *inp_m.shape[1:]), dtype=inp.dtype, device=inp.device)
+        self.direct_mesh.all_gather_into(out_m, inp_m)
+        return out_m.movedim(0, d).contiguous()
 
     def should_reduce_scatter(self, inp: torch.Tensor, dim: int = 0) -> bool:
-        return (
-            not self.disabled
-            and inp.numel() * inp.element_size() <= self._max_collective_bytes()
+        if self.disabled:
+            return False
+        if (
+            inp.numel() * inp.element_size() <= self._max_collective_bytes()
             and self._runtime.should_reduce_scatter(inp, dim=dim)
-        )
+        ):
+            return True
+        return self._can_use_direct_mesh(inp) and inp.shape[dim] % self.world_size == 0
 
     def reduce_scatter(self, inp: torch.Tensor, dim: int = 0) -> torch.Tensor:
-        if not self._announced_reduce_scatter:
-            self._announced_reduce_scatter = True
-            log = logger.info if self.rank == 0 else logger.debug
-            log("one-shot reduce-scatter is live: first routed input is %s %s along dim %d.",
-                tuple(inp.shape), str(inp.dtype).replace("torch.", ""), dim)
-        return self._runtime.reduce_scatter(inp, dim=dim)
+        if (
+            inp.numel() * inp.element_size() <= self._max_collective_bytes()
+            and self._runtime.should_reduce_scatter(inp, dim=dim)
+        ):
+            if not self._announced_reduce_scatter:
+                self._announced_reduce_scatter = True
+                log = logger.info if self.rank == 0 else logger.debug
+                log("one-shot reduce-scatter is live: first routed input is %s %s along dim %d.",
+                    tuple(inp.shape), str(inp.dtype).replace("torch.", ""), dim)
+            return self._runtime.reduce_scatter(inp, dim=dim)
+        assert self.direct_mesh is not None
+        d = dim if dim >= 0 else inp.ndim + dim
+        out_shape = list(inp.shape)
+        out_shape[d] //= self.world_size
+        out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+        self.direct_mesh.reduce_scatter_into(out, inp, dim=d)
+        return out
 
     def should_exchange(self, chunks: torch.Tensor, parts: torch.Tensor | None = None) -> bool:
-        return (
-            not self.disabled
-            and chunks.numel() * chunks.element_size() <= self._max_collective_bytes()
+        if self.disabled:
+            return False
+        if (
+            chunks.numel() * chunks.element_size() <= self._max_collective_bytes()
             and self._runtime.should_exchange(chunks, parts)
-        )
+        ):
+            return True
+        return self._can_use_direct_mesh(chunks) and chunks.shape[0] == self.world_size
 
     def exchange_into(self, chunks: torch.Tensor, parts: torch.Tensor) -> torch.Tensor:
-        if not self._announced_exchange:
-            self._announced_exchange = True
-            log = logger.info if self.rank == 0 else logger.debug
-            log("one-shot exchange is live: first routed tensor is %s %s.",
-                tuple(chunks.shape), str(chunks.dtype).replace("torch.", ""))
-        return self._runtime.exchange(chunks, out=parts)
+        if (
+            chunks.numel() * chunks.element_size() <= self._max_collective_bytes()
+            and self._runtime.should_exchange(chunks, parts)
+        ):
+            if not self._announced_exchange:
+                self._announced_exchange = True
+                log = logger.info if self.rank == 0 else logger.debug
+                log("one-shot exchange is live: first routed tensor is %s %s.",
+                    tuple(chunks.shape), str(chunks.dtype).replace("torch.", ""))
+            return self._runtime.exchange(chunks, out=parts)
+        assert self.direct_mesh is not None
+        self.direct_mesh.exchange_into(chunks, parts, copy_self=False)
+        return parts
 
     def should_all_to_all_rows(self, inp: torch.Tensor, rows: int) -> bool:
-        return (
-            not self.disabled
-            and inp.numel() * inp.element_size() <= self._max_collective_bytes()
+        if self.disabled:
+            return False
+        if (
+            inp.numel() * inp.element_size() <= self._max_collective_bytes()
             and self._runtime.should_all_to_all_rows(inp, rows)
-        )
+        ):
+            return True
+        return self._can_use_direct_mesh(inp) and inp.shape[0] == self.world_size * rows
 
     def all_to_all_rows(self, inp: torch.Tensor, rows: int) -> torch.Tensor:
-        if not self._announced_a2a:
-            self._announced_a2a = True
-            log = logger.info if self.rank == 0 else logger.debug
-            log("one-shot all-to-all rows is live: first routed tensor is %s %s (rows=%d).",
-                tuple(inp.shape), str(inp.dtype).replace("torch.", ""), rows)
-        return self._runtime.all_to_all_rows(inp, rows)
+        if (
+            inp.numel() * inp.element_size() <= self._max_collective_bytes()
+            and self._runtime.should_all_to_all_rows(inp, rows)
+        ):
+            if not self._announced_a2a:
+                self._announced_a2a = True
+                log = logger.info if self.rank == 0 else logger.debug
+                log("one-shot all-to-all rows is live: first routed tensor is %s %s (rows=%d).",
+                    tuple(inp.shape), str(inp.dtype).replace("torch.", ""), rows)
+            return self._runtime.all_to_all_rows(inp, rows)
+        assert self.direct_mesh is not None
+        send = inp.contiguous().reshape(self.world_size, rows, *inp.shape[1:])
+        recv = torch.empty_like(send)
+        self.direct_mesh.exchange_into(send, recv, copy_self=True)
+        return recv.reshape(inp.shape)
+
+    def broadcast(self, inp: torch.Tensor, src: int = 0) -> torch.Tensor:
+        assert self.direct_mesh is not None
+        self.direct_mesh.broadcast_into(inp, src=src)
+        return inp
 
     def supports_fused_add_rms_norm(self) -> bool:
         return False
@@ -286,6 +382,9 @@ class SparknetOneShotAllReduce:
             yield
 
     def close(self) -> None:
+        if self.direct_mesh is not None:
+            self.direct_mesh.close()
+            self.direct_mesh = None
         if self._runtime is not None:
             self._runtime.close()
             self._runtime = None

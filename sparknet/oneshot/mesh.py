@@ -561,7 +561,9 @@ class DirectMesh:
             return
         max_chunk = (self._ag_end // (2 * self.world_size)) & ~4095
         src_u8 = src_c.view(torch.uint8).reshape(-1)
-        dst_u8 = dst.view(torch.uint8).reshape(self.world_size, local_bytes)
+        dst_is_contig = dst.is_contiguous()
+        dst_buf = dst if dst_is_contig else torch.empty_like(dst, memory_format=torch.contiguous_format)
+        dst_u8 = dst_buf.view(torch.uint8).reshape(self.world_size, local_bytes)
         off = 0
         while off < local_bytes:
             cbytes = min(max_chunk, local_bytes - off)
@@ -574,6 +576,160 @@ class DirectMesh:
             with torch.cuda.stream(st):
                 dst_u8[:, off : off + cbytes].copy_(slab_u8, non_blocking=True)
             off += cbytes
+        if not dst_is_contig:
+            with torch.cuda.stream(st):
+                dst.copy_(dst_buf, non_blocking=True)
+
+    @property
+    def failed(self) -> bool:
+        return self._closed or self._mesh is None or bool(self._lib.roce_mesh_failed(self._mesh))
+
+    def error(self) -> str:
+        if self._mesh is None:
+            return "DirectMesh closed"
+        raw = self._lib.roce_mesh_error(self._mesh)
+        return raw.decode() if raw else ""
+
+    def reduce_scatter_into(
+        self,
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        *,
+        dim: int = 0,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Rank-order FP32-accumulated Zero-SM ReduceScatter from ``src`` into ``dst``."""
+        st = stream if stream is not None else torch.cuda.current_stream(self.device)
+        ndim = src.ndim
+        d = dim if dim >= 0 else ndim + dim
+        if d != 0:
+            src_m = src.movedim(d, 0).contiguous()
+            dst_m = torch.empty(
+                (src_m.shape[0] // self.world_size, *src_m.shape[1:]),
+                dtype=dst.dtype,
+                device=dst.device,
+            )
+            self.reduce_scatter_into(dst_m, src_m, dim=0, stream=st)
+            with torch.cuda.stream(st):
+                dst.copy_(dst_m.movedim(0, d), non_blocking=True)
+            return
+        src_c = src.contiguous()
+        total_elems = src_c.numel()
+        if total_elems == 0:
+            return
+        if total_elems % self.world_size != 0:
+            raise ValueError(
+                f"DirectMesh reduce_scatter requires numel divisible by world_size={self.world_size}"
+            )
+        per_rank_elems = total_elems // self.world_size
+        elem_size = src_c.element_size()
+        max_chunk_bytes = (self._ex_bytes // (2 * self.world_size)) & ~4095
+        max_chunk_elems = max(1, max_chunk_bytes // elem_size)
+        send_2d = src_c.reshape(self.world_size, per_rank_elems)
+        dst_is_contig = dst.is_contiguous()
+        dst_buf = dst if dst_is_contig else torch.empty_like(dst, memory_format=torch.contiguous_format)
+        dst_1d = dst_buf.reshape(per_rank_elems)
+        is_float = src_c.is_floating_point()
+        off = 0
+        while off < per_rank_elems:
+            c = min(max_chunk_elems, per_rank_elems - off)
+            cbytes = c * elem_size
+            s_off = self._ex_base
+            r_off = self._ex_base + ((self.world_size * cbytes + 4095) & ~4095)
+            s_view = self.view(s_off, (self.world_size, c), src_c.dtype)
+            r_view = self.view(r_off, (self.world_size, c), src_c.dtype)
+            with torch.cuda.stream(st):
+                for p in range(self.world_size):
+                    if p == self.rank:
+                        r_view[self.rank].copy_(send_2d[p, off : off + c], non_blocking=True)
+                    else:
+                        s_view[p].copy_(send_2d[p, off : off + c], non_blocking=True)
+            wait = self.exchange_async(s_off, r_off, cbytes, cbytes, stream=st)
+            wait(st)
+            with torch.cuda.stream(st):
+                if is_float and src_c.dtype != torch.float64:
+                    acc = r_view[0].to(torch.float32)
+                    for p in range(1, self.world_size):
+                        acc.add_(r_view[p].to(torch.float32))
+                    dst_1d[off : off + c].copy_(acc.to(dst_buf.dtype), non_blocking=True)
+                else:
+                    acc = r_view[0].clone()
+                    for p in range(1, self.world_size):
+                        acc.add_(r_view[p])
+                    dst_1d[off : off + c].copy_(acc, non_blocking=True)
+            off += c
+        if not dst_is_contig:
+            with torch.cuda.stream(st):
+                dst.copy_(dst_buf, non_blocking=True)
+
+    def all_reduce_into(
+        self,
+        tensor: torch.Tensor,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """In-place rank-order FP32-accumulated Zero-SM AllReduce on ``tensor``."""
+        st = stream if stream is not None else torch.cuda.current_stream(self.device)
+        numel = tensor.numel()
+        if numel == 0:
+            return
+        nbytes = numel * tensor.element_size()
+        if numel % self.world_size == 0 and nbytes >= 65536:
+            per_rank = numel // self.world_size
+            t_c = tensor if tensor.is_contiguous() else tensor.contiguous()
+            reduced = torch.empty((per_rank,), dtype=t_c.dtype, device=t_c.device)
+            self.reduce_scatter_into(reduced, t_c.reshape(self.world_size, per_rank), dim=0, stream=st)
+            self.all_gather_into(t_c.reshape(self.world_size, per_rank), reduced, stream=st)
+            if not tensor.is_contiguous():
+                with torch.cuda.stream(st):
+                    tensor.copy_(t_c, non_blocking=True)
+            return
+        t_c = tensor if tensor.is_contiguous() else tensor.contiguous()
+        gathered = torch.empty((self.world_size, *t_c.shape), dtype=t_c.dtype, device=t_c.device)
+        self.all_gather_into(gathered, t_c, stream=st)
+        with torch.cuda.stream(st):
+            if t_c.is_floating_point() and t_c.dtype != torch.float64:
+                acc = gathered[0].to(torch.float32)
+                for p in range(1, self.world_size):
+                    acc.add_(gathered[p].to(torch.float32))
+                tensor.copy_(acc.to(tensor.dtype), non_blocking=True)
+            else:
+                acc = gathered[0].clone()
+                for p in range(1, self.world_size):
+                    acc.add_(gathered[p])
+                tensor.copy_(acc, non_blocking=True)
+
+    def broadcast_into(
+        self,
+        tensor: torch.Tensor,
+        src: int = 0,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """In-place Zero-SM Broadcast from ``src`` rank into ``tensor`` on all ranks."""
+        st = stream if stream is not None else torch.cuda.current_stream(self.device)
+        nbytes = tensor.numel() * tensor.element_size()
+        if nbytes == 0:
+            return
+        max_chunk = (self._ag_end // (2 * self.world_size)) & ~4095
+        t_is_contig = tensor.is_contiguous()
+        t_buf = tensor if t_is_contig else tensor.contiguous()
+        t_u8 = t_buf.view(torch.uint8).reshape(-1)
+        off = 0
+        while off < nbytes:
+            cbytes = min(max_chunk, nbytes - off)
+            slab_off = self._alloc_ag_block(self.world_size * cbytes)
+            slab_u8 = self.view(slab_off, (self.world_size, cbytes), torch.uint8)
+            if self.rank == src:
+                with torch.cuda.stream(st):
+                    slab_u8[self.rank].copy_(t_u8[off : off + cbytes], non_blocking=True)
+            wait = self.allgather_async(((slab_off, slab_off, cbytes, cbytes),), stream=st)
+            wait(st)
+            if self.rank != src:
+                with torch.cuda.stream(st):
+                    t_u8[off : off + cbytes].copy_(slab_u8[src], non_blocking=True)
+            off += cbytes
+        if not t_is_contig and self.rank != src:
+            with torch.cuda.stream(st):
+                tensor.copy_(t_buf, non_blocking=True)
 
     def exchange_into(
         self,
@@ -590,7 +746,9 @@ class DirectMesh:
         if peer_bytes == 0:
             return
         send_u8 = send.contiguous().view(torch.uint8).reshape(self.world_size, peer_bytes)
-        recv_u8 = recv.view(torch.uint8).reshape(self.world_size, peer_bytes)
+        recv_is_contig = recv.is_contiguous()
+        recv_buf = recv if recv_is_contig else torch.empty_like(recv, memory_format=torch.contiguous_format)
+        recv_u8 = recv_buf.view(torch.uint8).reshape(self.world_size, peer_bytes)
         if copy_self:
             with torch.cuda.stream(st):
                 recv_u8[self.rank].copy_(send_u8[self.rank], non_blocking=True)
@@ -607,6 +765,11 @@ class DirectMesh:
         ):
             wait = self.exchange_async(s_off, r_off, peer_bytes, peer_bytes, stream=st)
             wait(st)
+            if not recv_is_contig:
+                with torch.cuda.stream(st):
+                    for p in range(self.world_size):
+                        if copy_self or p != self.rank:
+                            recv[p].copy_(recv_buf[p], non_blocking=True)
             return
         # Chunked path for arbitrary device tensors.
         max_peer = (self._ex_bytes // (2 * self.world_size)) & ~4095
@@ -630,6 +793,11 @@ class DirectMesh:
                     if p != self.rank:
                         recv_u8[p, off : off + cbytes].copy_(r_view[p], non_blocking=True)
             off += cbytes
+        if not recv_is_contig:
+            with torch.cuda.stream(st):
+                for p in range(self.world_size):
+                    if copy_self or p != self.rank:
+                        recv[p].copy_(recv_buf[p], non_blocking=True)
 
     def close(self) -> None:
         if getattr(self, "_closed", True):

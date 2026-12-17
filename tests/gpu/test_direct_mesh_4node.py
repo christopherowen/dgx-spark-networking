@@ -134,6 +134,34 @@ def main() -> None:
     if rank == 0:
         print("PASS: 100-iter AllToAll (device + zero-copy slab) bit-exact", flush=True)
 
+    # 2b. Bit-exact ReduceScatter, AllReduce, and Broadcast (rank-order FP32)
+    for rows in (16, 1024):
+        src = torch.randn((world * rows, 512), dtype=torch.bfloat16, device=device, generator=gen)
+        dst_rs = torch.empty((rows, 512), dtype=torch.bfloat16, device=device)
+        mesh.reduce_scatter_into(dst_rs, src, dim=0)
+        torch.cuda.synchronize()
+        all_src = [torch.empty_like(src.cpu()) for _ in range(world)]
+        dist.all_gather(all_src, src.cpu())
+        ref_rs = torch.zeros((rows, 512), dtype=torch.float32)
+        for p in range(world):
+            ref_rs += all_src[p][rank * rows : (rank + 1) * rows].float()
+        assert torch.equal(dst_rs.cpu().view(torch.int16), ref_rs.to(torch.bfloat16).view(torch.int16))
+
+        ar_t = src.clone()
+        mesh.all_reduce_into(ar_t)
+        torch.cuda.synchronize()
+        ref_ar = torch.zeros_like(src.cpu(), dtype=torch.float32)
+        for p in range(world):
+            ref_ar += all_src[p].float()
+        assert torch.equal(ar_t.cpu().view(torch.int16), ref_ar.to(torch.bfloat16).view(torch.int16))
+
+        bc_t = src.clone()
+        mesh.broadcast_into(bc_t, src=world - 1)
+        torch.cuda.synchronize()
+        assert torch.equal(bc_t.cpu().view(torch.int16), all_src[world - 1].view(torch.int16))
+    if rank == 0:
+        print("PASS: ReduceScatter, AllReduce, and Broadcast bit-exact (rank-order FP32)", flush=True)
+
     # 3. Wire-speed latency & bandwidth on DS4.1 shapes
     swa = torch.empty((4048, 528), dtype=torch.uint8, device=device)
     xq_v = torch.empty((4048, 5120), dtype=torch.uint8, device=device)
