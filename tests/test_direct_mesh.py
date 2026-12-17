@@ -25,7 +25,20 @@ class DirectMeshExportTest(unittest.TestCase):
             / "__init__.py"
         ).read_text()
         self.assertIn("DirectMesh", init_py)
+        self.assertIn("BandedExchange", init_py)
         self.assertIn("ROCE_MESH_MAX_SEGS", init_py)
+
+    def test_roce_all_reduce_all_to_all_rows_returns_3d(self) -> None:
+        src = (
+            Path(__file__).resolve().parents[1]
+            / "sparknet"
+            / "integration"
+            / "vllm"
+            / "roce_all_reduce.py"
+        ).read_text()
+        self.assertIn("0 < inp.shape[0] <= self.world_size * rows", src)
+        self.assertIn("return recv", src)
+        self.assertNotIn("return recv.reshape(inp.shape)", src)
 
     def test_roce_mesh_header_declares_v2_collectives_and_worker(self) -> None:
         hdr = (

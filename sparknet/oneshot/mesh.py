@@ -799,6 +799,56 @@ class DirectMesh:
                     if copy_self or p != self.rank:
                         recv[p].copy_(recv_buf[p], non_blocking=True)
 
+    def can_banded_exchange(
+        self,
+        bands: int,
+        local_rows: int,
+        row_shape: Sequence[int],
+        dtype: torch.dtype,
+    ) -> bool:
+        """Whether a ``bands``-way ping-pong Zero-SM exchange fits the exchange arena."""
+        if (
+            self._closed
+            or self._mesh is None
+            or bands < 2
+            or local_rows <= 0
+            or self._lib.roce_mesh_worker_active(self._mesh) == 0
+        ):
+            return False
+        elems = int(local_rows)
+        for d in row_shape:
+            elems *= int(d)
+        peer_bytes = elems * dtype.itemsize
+        if peer_bytes <= 0:
+            return False
+        band_bytes = self.world_size * peer_bytes
+        send_stride = (band_bytes + 4095) & ~4095
+        total_need = 2 * send_stride + bands * band_bytes
+        return total_need <= self._ex_bytes
+
+    def banded_exchange(
+        self,
+        bands: int,
+        local_rows: int,
+        row_shape: Sequence[int],
+        dtype: torch.dtype,
+    ) -> BandedExchange:
+        """Allocate a reusable Zero-SM ping-pong banded exchange in the UMA slab.
+
+        Each band ``b`` writes peer blocks into ``session.send_buf(b)``, launches
+        RDMA via ``session.launch(b)``, and writes this rank's own block directly
+        into ``session.recv_self_buf(b)``. ``session.finish()`` awaits the final
+        bands in hardware (``cuStreamWaitValue64_v2``) and returns the contiguous
+        zero-copy ``(bands, world, local_rows, *row_shape)`` slab view.
+        """
+        if not self.can_banded_exchange(bands, local_rows, row_shape, dtype):
+            raise ValueError(
+                f"DirectMesh banded_exchange(bands={bands}, local_rows={local_rows}, "
+                f"row_shape={tuple(row_shape)}, dtype={dtype}) does not fit exchange arena "
+                f"({self._ex_bytes} B)"
+            )
+        return BandedExchange(self, bands, local_rows, tuple(int(d) for d in row_shape), dtype)
+
     def close(self) -> None:
         if getattr(self, "_closed", True):
             return
@@ -815,3 +865,77 @@ class DirectMesh:
             self.close()
         except Exception:
             pass
+
+
+class BandedExchange:
+    """Double-buffered ping-pong Zero-SM banded AllToAll session on ``DirectMesh``."""
+
+    def __init__(
+        self,
+        mesh: DirectMesh,
+        bands: int,
+        local_rows: int,
+        row_shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ) -> None:
+        self.mesh = mesh
+        self.bands = int(bands)
+        self.world_size = mesh.world_size
+        self.rank = mesh.rank
+        self.local_rows = int(local_rows)
+        self.row_shape = row_shape
+        self.dtype = dtype
+
+        elems = self.local_rows
+        for d in row_shape:
+            elems *= d
+        self.peer_bytes = elems * dtype.itemsize
+        self.band_bytes = self.world_size * self.peer_bytes
+        send_stride = (self.band_bytes + 4095) & ~4095
+        ex_base = mesh.exchange_arena_base
+        self._send_offs = (ex_base, ex_base + send_stride)
+        self._recv_base = ex_base + 2 * send_stride
+        self._send_bufs = (
+            mesh.view(self._send_offs[0], (self.world_size, self.local_rows, *row_shape), dtype),
+            mesh.view(self._send_offs[1], (self.world_size, self.local_rows, *row_shape), dtype),
+        )
+        self.recv_buf = mesh.view(
+            self._recv_base, (self.bands, self.world_size, self.local_rows, *row_shape), dtype
+        )
+        self._waits: list[Callable[[torch.cuda.Stream | None], None] | None] = [None] * self.bands
+
+    def send_buf(
+        self, band_idx: int, stream: torch.cuda.Stream | None = None
+    ) -> torch.Tensor:
+        """Return the ``(world, local_rows, *row_shape)`` ping-pong send view for
+        ``band_idx``, first awaiting ``band_idx - 2`` in hardware when reusing a slot."""
+        if band_idx >= 2:
+            prev = self._waits[band_idx - 2]
+            if prev is not None:
+                prev(stream)
+                self._waits[band_idx - 2] = None
+        return self._send_bufs[band_idx & 1]
+
+    def recv_self_buf(self, band_idx: int) -> torch.Tensor:
+        """Return this rank's ``(local_rows, *row_shape)`` receive slot for ``band_idx``."""
+        return self.recv_buf[band_idx, self.rank]
+
+    def launch(
+        self, band_idx: int, stream: torch.cuda.Stream | None = None
+    ) -> None:
+        """Trigger Zero-SM RoCE AllToAll exchange for ``band_idx`` on ``stream``."""
+        self._waits[band_idx] = self.mesh.exchange_async(
+            self._send_offs[band_idx & 1],
+            self._recv_base + band_idx * self.band_bytes,
+            self.peer_bytes,
+            self.peer_bytes,
+            stream=stream,
+        )
+
+    def finish(self, stream: torch.cuda.Stream | None = None) -> torch.Tensor:
+        """Await any remaining in-flight bands in hardware and return ``recv_buf``."""
+        for idx, wait in enumerate(self._waits):
+            if wait is not None:
+                wait(stream)
+                self._waits[idx] = None
+        return self.recv_buf

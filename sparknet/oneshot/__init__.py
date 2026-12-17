@@ -47,6 +47,7 @@ from ._proxy import (
 )
 from .mesh import (
     ROCE_MESH_MAX_SEGS,
+    BandedExchange,
     DirectMesh,
 )
 from .p2p import (
@@ -95,6 +96,7 @@ __all__ = [
     "DEFAULT_P2P_PACK_BYTES",
     "DEFAULT_P2P_SLOT_BYTES",
     "DEFAULT_P2P_TIMEOUT_MS",
+    "BandedExchange",
     "DirectMesh",
     "HostBusyCallbacks",
     "KernelResolutionFrozenError",

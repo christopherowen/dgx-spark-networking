@@ -346,7 +346,11 @@ class SparknetOneShotAllReduce:
             and self._runtime.should_all_to_all_rows(inp, rows)
         ):
             return True
-        return self._can_use_direct_mesh(inp) and inp.shape[0] == self.world_size * rows
+        return (
+            self._can_use_direct_mesh(inp)
+            and rows > 0
+            and 0 < inp.shape[0] <= self.world_size * rows
+        )
 
     def all_to_all_rows(self, inp: torch.Tensor, rows: int) -> torch.Tensor:
         if (
@@ -360,10 +364,19 @@ class SparknetOneShotAllReduce:
                     tuple(inp.shape), str(inp.dtype).replace("torch.", ""), rows)
             return self._runtime.all_to_all_rows(inp, rows)
         assert self.direct_mesh is not None
-        send = inp.contiguous().reshape(self.world_size, rows, *inp.shape[1:])
+        padded_rows = self.world_size * rows
+        tail = inp.shape[1:]
+        if inp.shape[0] == padded_rows and inp.is_contiguous():
+            send = inp.view(self.world_size, rows, *tail)
+        else:
+            send = torch.empty((self.world_size, rows, *tail), dtype=inp.dtype, device=inp.device)
+            flat = send.view(padded_rows, *tail)
+            flat[: inp.shape[0]].copy_(inp)
+            if inp.shape[0] < padded_rows:
+                flat[inp.shape[0] :].zero_()
         recv = torch.empty_like(send)
         self.direct_mesh.exchange_into(send, recv, copy_self=True)
-        return recv.reshape(inp.shape)
+        return recv
 
     def broadcast(self, inp: torch.Tensor, src: int = 0) -> torch.Tensor:
         assert self.direct_mesh is not None
