@@ -65,6 +65,7 @@ class SparknetOneShotAllReduce:
     """Route eligible tensor-parallel all-reduces and all-gathers to ``sparknet.oneshot``."""
 
     backend_name = "SPARKNET_ONESHOT"
+    registers_graph_buffers = False
 
     def __init__(
         self,
