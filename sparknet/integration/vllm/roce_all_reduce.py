@@ -130,6 +130,7 @@ class SparknetOneShotAllReduce:
                 self.direct_mesh = oneshot.DirectMesh(
                     group=group,
                     slab_bytes=mesh_mb * 1024 * 1024,
+                    timeout_ms=self._runtime.timeout_ms,
                     device=device,
                 )
         except Exception as exc:  # noqa: BLE001 - the runtime already coordinated ranks

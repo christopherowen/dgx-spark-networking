@@ -41,6 +41,24 @@ class DirectMeshExportTest(unittest.TestCase):
         self.assertNotIn("return recv.reshape(inp.shape)", src)
         self.assertIn("def should_broadcast(", src)
         self.assertIn("self.direct_mesh.broadcast_into(", src)
+        self.assertIn("timeout_ms=self._runtime.timeout_ms,", src)
+
+    @unittest.skipUnless(_HAS_TORCH, "torch not installed")
+    def test_direct_mesh_timeout_honors_sparknet_roce_timeout_ms(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from sparknet.oneshot.mesh import _resolve_mesh_timeout_ms
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPARKNET_ROCE_TIMEOUT_MS", None)
+            self.assertEqual(_resolve_mesh_timeout_ms(None), 10_000)
+            self.assertEqual(_resolve_mesh_timeout_ms(25_000), 25_000)
+        with patch.dict(os.environ, {"SPARKNET_ROCE_TIMEOUT_MS": "60000"}, clear=False):
+            self.assertEqual(_resolve_mesh_timeout_ms(None), 60_000)
+            self.assertEqual(_resolve_mesh_timeout_ms(15_000), 15_000)
+        with self.assertRaises(ValueError):
+            _resolve_mesh_timeout_ms(0)
 
     def test_roce_mesh_header_declares_v2_collectives_and_worker(self) -> None:
         hdr = (
