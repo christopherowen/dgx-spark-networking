@@ -13,7 +13,7 @@ class Geometry:
 
     world_size: int
     rank: int
-    topology: str  # direct | ring4 | mesh4
+    topology: str  # direct | ring4 | mesh4 | chain3
     hca_names: tuple[str, ...]
     peer_hca_indices: tuple[tuple[int, ...], ...]
     stripe_count: int
@@ -28,10 +28,12 @@ class Geometry:
             problems.append("world_size must be 2..16")
         if not 0 <= self.rank < self.world_size:
             problems.append("rank must belong to the group")
-        if self.topology not in ("direct", "ring4", "mesh4"):
+        if self.topology not in ("direct", "ring4", "mesh4", "chain3"):
             problems.append(f"unknown topology {self.topology!r}")
-        if self.topology != "direct" and self.world_size != 4:
+        if self.topology in ("ring4", "mesh4") and self.world_size != 4:
             problems.append(f"{self.topology} requires four ranks")
+        if self.topology == "chain3" and self.world_size != 3:
+            problems.append("chain3 requires three ranks")
         if not 1 <= len(self.hca_names) <= 4:
             problems.append("1..4 local HCAs")
         if len(self.peer_hca_indices) != self.world_size:

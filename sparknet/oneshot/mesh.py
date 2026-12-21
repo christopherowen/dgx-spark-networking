@@ -9,8 +9,8 @@ synchronized with CUDA streams via ``cuStreamWriteValue64_v2`` and
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
-import ipaddress
 import os
 from typing import Callable, Sequence
 
@@ -261,7 +261,7 @@ class DirectMesh:
             peer_hca_names=None,
             topology=topo,
         )
-        ring4 = 1 if topo == "ring4" else 0
+        ring4 = 1 if topo == "ring4" else (3 if topo == "chain3" else 0)
         hca_index = {name: i for i, name in enumerate(hca_names)}
         peer_indices = []
         for p in range(self.world_size):
@@ -278,7 +278,8 @@ class DirectMesh:
 
         subnets = _subnets_from_env()
         gid_nets = _gid_networks(hca_names, subnets)
-        self.ring4 = bool(ring4)
+        self.ring4 = ring4 == 1
+        self.chain3 = ring4 == 3
         self.n_stripes = n_stripes
 
         # Allocate GPU-visible mapped UMA slab. Prefer anonymous mmap +
@@ -825,9 +826,9 @@ class DirectMesh:
         r_off = recv_u8.data_ptr() - slab_base
         total = self.world_size * peer_bytes
         if (
-            0 <= s_off
+            s_off >= 0
             and s_off + total <= self.usable_bytes
-            and 0 <= r_off
+            and r_off >= 0
             and r_off + total <= self.usable_bytes
         ):
             wait = self.exchange_async(s_off, r_off, peer_bytes, peer_bytes, stream=st)
@@ -938,10 +939,8 @@ class DirectMesh:
             self._host_ptr = ctypes.c_void_p(0)
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 class BandedExchange:

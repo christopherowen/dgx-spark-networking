@@ -19,6 +19,7 @@ class NodeMapTest(unittest.TestCase):
     def setUp(self):
         self.two = example("tp2-direct")
         self.three = example("tp3-triangle")
+        self.chain = example("tp3-chain")
         self.four = example("tp4-ring")
         self.switched = example("switched")
 
@@ -26,6 +27,7 @@ class NodeMapTest(unittest.TestCase):
         for transport in ("oneshot-direct", "nccl-direct"):
             self.assertEqual(topology.problems(self.two, transport), [], transport)
             self.assertEqual(topology.problems(self.three, transport), [], transport)
+        self.assertEqual(topology.problems(self.chain, "oneshot-chain3"), [])
         for transport in ("oneshot-ring4", "nccl-ring", "oneshot-mesh4"):
             self.assertEqual(topology.problems(self.four, transport), [], transport)
         self.assertEqual(topology.problems(self.four, "oneshot-mesh4", mesh_paths=4), [])
@@ -35,10 +37,13 @@ class NodeMapTest(unittest.TestCase):
     def test_fabric_kinds_and_wrong_shapes(self):
         self.assertEqual(topology.fabric_kind("oneshot-direct", 2), "direct2")
         self.assertEqual(topology.fabric_kind("nccl-direct", 3), "triangle3")
+        self.assertEqual(topology.fabric_kind("oneshot-chain3", 3), "chain3")
+        self.assertEqual(topology.roce_topology("oneshot-chain3"), "chain3")
         self.assertEqual(topology.fabric_kind("nccl-ring", 4), "ring4")
         self.assertEqual(topology.fabric_kind("oneshot-mesh4", 4), "mesh4")
         self.assertEqual(topology.fabric_kind("nccl-switched", 8), "switched")
         self.assertTrue(any("nccl-ring, oneshot-ring4 or oneshot-mesh4" in p for p in topology.problems(self.four, "oneshot-direct")))
+        self.assertTrue(any("exactly three" in p for p in topology.problems(self.four, "oneshot-chain3")))
         self.assertTrue(any("exactly four" in p for p in topology.problems(self.three, "oneshot-ring4")))
         self.assertTrue(any("unknown fabric transport" in p for p in topology.problems(self.four, "switched")))
         self.assertTrue(any("switched fabric has no per-peer cables" in p for p in topology.problems(self.four, "oneshot-switched")))
@@ -89,6 +94,23 @@ class NodeMapTest(unittest.TestCase):
             topology.subset(ring, ["dgx1"])
         with self.assertRaises(KeyError):
             topology.subset(ring, ["dgx1", "dgx9"])
+
+    def test_subset_carves_a_chain3_out_of_a_ring(self):
+        ring = example("tp4-ring")
+        chain = topology.subset(ring, ["dgx1", "dgx2", "dgx3"])
+        self.assertEqual(topology.problems(chain, "oneshot-chain3"), [])
+        self.assertEqual([n["name"] for n in chain["nodes"]], ["dgx1", "dgx2", "dgx3"])
+        self.assertEqual([n["rank"] for n in chain["nodes"]], [0, 1, 2])
+        self.assertEqual(set(chain["nodes"][0]["roce_peer_hcas"]), {"1"})
+        self.assertEqual(set(chain["nodes"][1]["roce_peer_hcas"]), {"0", "2"})
+        self.assertEqual(set(chain["nodes"][2]["roce_peer_hcas"]), {"1"})
+        env0 = render.node_environment(chain, chain["nodes"][0], transport="oneshot-chain3")
+        self.assertEqual(env0["SPARKNET_ROCE_TOPOLOGY"], "chain3")
+        self.assertEqual(env0["NCCL_RUNTIME_CONNECT"], "1")
+        self.assertEqual(env0["NCCL_CUMEM_ENABLE"], "1")
+        self.assertEqual(env0["NCCL_IB_HCA"], "=roceP2p1s0f0,rocep1s0f0")
+        env1 = render.node_environment(chain, chain["nodes"][1], transport="oneshot-chain3")
+        self.assertEqual(len(env1["NCCL_IB_HCA"].lstrip("=").split(",")), 4)
 
     def test_subset_keeps_a_triangle_and_a_second_cable(self):
         triangle = example("tp3-triangle")

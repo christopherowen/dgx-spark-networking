@@ -171,6 +171,12 @@ class TraceAnalysisTest(unittest.TestCase):
         self.assertTrue(trace.adjacent(4, 0, 1, "ring4"))
         self.assertTrue(trace.adjacent(4, 0, 3, "ring4"))
         self.assertFalse(trace.adjacent(4, 0, 2, "ring4"))
+        self.assertTrue(trace.adjacent(3, 0, 1, "chain3"))
+        self.assertFalse(trace.adjacent(3, 0, 2, "chain3"))
+        self.assertTrue(trace.adjacent(3, 1, 0, "chain3"))
+        self.assertTrue(trace.adjacent(3, 1, 2, "chain3"))
+        self.assertTrue(trace.adjacent(3, 2, 1, "chain3"))
+        self.assertFalse(trace.adjacent(3, 2, 0, "chain3"))
         self.assertTrue(trace.adjacent(3, 0, 2, "direct"))
 
 

@@ -147,7 +147,7 @@ ENV_PEER_HCAS = ("SPARKNET_ROCE_PEER_HCAS",)
 ENV_TIMEOUT_MS = ("SPARKNET_ROCE_TIMEOUT_MS",)
 ENV_TOPOLOGY = ("SPARKNET_ROCE_TOPOLOGY",)
 ENV_DISPATCH = ("SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES",)
-TOPOLOGIES = ("direct", "ring4", "mesh4")
+TOPOLOGIES = ("direct", "ring4", "mesh4", "chain3")
 
 
 def _removed_setting_problems(environ: Mapping[str, str]) -> list[str]:
@@ -290,14 +290,18 @@ def _resolve_hca_topology(
     All edges use the same stripe count so GPU launch geometry remains fixed.
     """
 
-    if topology not in ("direct", "ring4", "mesh4") or (topology != "direct" and world_size != 4):
-        raise ValueError("RoCE topology must be direct, or ring4/mesh4 with four ranks")
+    if (
+        topology not in ("direct", "ring4", "mesh4", "chain3")
+        or (topology in ("ring4", "mesh4") and world_size != 4)
+        or (topology == "chain3" and world_size != 3)
+    ):
+        raise ValueError("RoCE topology must be direct, chain3 with three ranks, or ring4/mesh4 with four ranks")
     explicit_routes = peer_hca_names
     if explicit_routes is None:
         explicit_routes = _peer_hca_names_from_env()
     if explicit_routes is None:
         if topology != "direct":
-            raise ValueError("ring4/mesh4 requires explicit HCA routes in cable order")
+            raise ValueError("ring4/mesh4/chain3 requires explicit HCA routes in cable order")
         names = tuple(hca_names) if hca_names else discover_hcas()
         names = names[:MAX_STRIPES]
         if not names:
@@ -308,13 +312,17 @@ def _resolve_hca_topology(
     normalized: dict[int, tuple[str, ...]] = {
         int(peer): tuple(names) for peer, names in explicit_routes.items()
     }
-    expected_peers = ({(rank - 1) % world_size, (rank + 1) % world_size}
-                      if topology == "ring4" else set(range(world_size)) - {rank})
+    if topology == "ring4":
+        expected_peers = {(rank - 1) % world_size, (rank + 1) % world_size}
+    elif topology == "chain3":
+        expected_peers = {peer for peer in (rank - 1, rank + 1) if 0 <= peer < world_size}
+    else:
+        expected_peers = set(range(world_size)) - {rank}
     if set(normalized) != expected_peers:
         missing = sorted(expected_peers - set(normalized))
         extra = sorted(set(normalized) - expected_peers)
         raise ValueError(
-            "peer_hca_names must name every non-self rank (direct) or both neighbours (ring4); "
+            "peer_hca_names must name every non-self rank (direct), both neighbours (ring4), or adjacent chain peers (chain3); "
             f"missing={missing}, extra={extra}"
         )
     widths = {len(route) for route in normalized.values()}
@@ -651,7 +659,9 @@ class RoceOneshotAllReduce:
             for i, s in enumerate(statuses):
                 peer_stripes = tuple(s[2].get("peer_stripes", ()))
                 expected = tuple(
-                    0 if peer == i or (self.topology == "ring4" and peer == (i + 2) % 4)
+                    0 if peer == i
+                    or (self.topology == "ring4" and peer == (i + 2) % 4)
+                    or (self.topology == "chain3" and abs(peer - i) > 1)
                     else 2 if reference["hca_count"] == 4 and peer != (i + 2) % 4
                     else reference["hca_count"]
                     for peer in range(self.world_size)

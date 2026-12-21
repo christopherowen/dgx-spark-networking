@@ -57,7 +57,7 @@ PROXY_WORDS = ("seen", "posted", "relayed", "drained")
 # so proxy words are used only when this matches the kernel's sequence (0: older traces).
 W_PROXY_SEQ = W_PROXY + len(PROXY_WORDS)
 
-TOPOLOGY_CODES = {"direct": 0, "ring4": 1, "mesh4": 2}
+TOPOLOGY_CODES = {"direct": 0, "ring4": 1, "mesh4": 2, "chain3": 3}
 
 
 def device_defines() -> dict[str, int]:
@@ -183,12 +183,14 @@ def peer_arrival(row, trace: Trace, peer: int, last: bool = True) -> int:
 
 
 def adjacent(world: int, rank: int, peer: int, topology: str) -> bool:
-    """Peers the proxy posts to directly (the ring relays the opposite rank)."""
+    """Peers the proxy posts to directly (ring4 relays opposite ranks; chain3 relays ends via rank 1)."""
     if peer == rank:
         return False
-    if topology != "ring4":
-        return True
-    return peer in ((rank + 1) % world, (rank - 1) % world)
+    if topology == "ring4":
+        return peer in ((rank + 1) % world, (rank - 1) % world)
+    if topology == "chain3":
+        return abs(peer - rank) == 1
+    return True
 
 
 def phases(trace: Trace) -> dict[str, dict | None]:

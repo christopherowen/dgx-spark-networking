@@ -152,7 +152,8 @@ def cmd_topology_subset(args) -> int:
     text = json.dumps(document, indent=2) + "\n"
     if args.out:
         Path(args.out).write_text(text)
-        print(f"wrote {args.out}: {len(document['nodes'])} nodes, validates as oneshot-direct")
+        kind = "oneshot-chain3" if not topology.problems(document, "oneshot-chain3") else "oneshot-direct"
+        print(f"wrote {args.out}: {len(document['nodes'])} nodes, validates as {kind}")
     else:
         print(text, end="")
     return 0

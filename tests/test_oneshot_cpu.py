@@ -44,7 +44,7 @@ class ProxySimulatorTest(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run([binary], capture_output=True, text=True, timeout=300)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn("PASS: direct3/ring4/mesh4", run.stdout)
+            self.assertIn("PASS: direct3/chain3/ring4/mesh4", run.stdout)
             self.assertIn("p2p credit ring", run.stdout)
             self.assertIn("thread placement", run.stdout)
             self.assertIn("GID selection by address", run.stdout)
@@ -269,6 +269,24 @@ class TopologyResolverTest(unittest.TestCase):
                 self.assertEqual(result[rank], ())
                 self.assertEqual(result[(rank + 2) % 4], ())
                 self.assertEqual({p: result[p] for p in peers}, routes)
+
+    def test_chain3_routes_only_adjacent_peers(self):
+        for rank, peers in ((0, (1,)), (1, (0, 2)), (2, (1,))):
+            for width in (1, 2):
+                routes = {p: tuple(f"hca{p}_{i}" for i in range(width)) for p in peers}
+                names, result, stripes = self.resolve(world_size=3, rank=rank, hca_names=None,
+                                                      peer_hca_names=routes, topology="chain3")
+                self.assertEqual((len(names), stripes), (len(peers) * width, width))
+                self.assertEqual(result[rank], ())
+                if rank == 0:
+                    self.assertEqual(result[2], ())
+                elif rank == 2:
+                    self.assertEqual(result[0], ())
+                self.assertEqual({p: result[p] for p in peers}, routes)
+        with self.assertRaises(ValueError):
+            self.resolve(world_size=4, rank=0, hca_names=("a",), peer_hca_names={1: ("a",)}, topology="chain3")
+        with self.assertRaises(ValueError):
+            self.resolve(world_size=3, rank=0, hca_names=("a", "b"), peer_hca_names={1: ("a",), 2: ("b",)}, topology="chain3")
 
     def test_invalid_geometry_rejected(self):
         for world, routes in ((3, {1: ("a",), 2: ("b",)}), (4, None), (4, {1: ("a",), 2: ("b",), 3: ("c",)})):

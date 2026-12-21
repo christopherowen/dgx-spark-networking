@@ -429,7 +429,7 @@ class Proxy:
         that network (``0.0.0.0/0``: any address) and fails naming the device
         when there is none or more than one.
         """
-        if topology not in ("direct", "ring4", "mesh4"):
+        if topology not in ("direct", "ring4", "mesh4", "chain3"):
             raise ValueError(f"unknown RoCE topology: {topology}")
         self.topology = topology
         self.traffic_class = _traffic_class()
@@ -458,7 +458,7 @@ class Proxy:
             networks,
             prefixes,
             self.traffic_class,
-            {"direct": 0, "ring4": 1, "mesh4": 2}[topology],
+            {"direct": 0, "ring4": 1, "mesh4": 2, "chain3": 3}[topology],
             ctypes.c_void_p(int(region_ptr)),
             int(region_bytes),
             int(slot_bytes),
