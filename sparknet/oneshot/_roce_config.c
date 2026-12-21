@@ -77,6 +77,10 @@ int sparknet_parse_topology(const char *name, int *out_topology) {
         *out_topology = SPARKNET_TOPOLOGY_MESH4;
         return 0;
     }
+    if (strcmp(name, "chain3") == 0) {
+        *out_topology = SPARKNET_TOPOLOGY_CHAIN3;
+        return 0;
+    }
     return -1;
 }
 
@@ -287,7 +291,7 @@ int sparknet_parse_rank_config(
         cfg_set_err(err, err_cap, "sparknet_parse_rank_config: NULL argument");
         return -1;
     }
-    if (topology_override < SPARKNET_TOPOLOGY_AUTO || topology_override > SPARKNET_TOPOLOGY_MESH4) {
+    if (topology_override < SPARKNET_TOPOLOGY_AUTO || topology_override > SPARKNET_TOPOLOGY_CHAIN3) {
         cfg_set_err(err, err_cap, "invalid topology_override: %d", topology_override);
         return -1;
     }
@@ -321,7 +325,9 @@ int sparknet_parse_rank_config(
 
     int world = 0;
     int found = 0;
+    int found_rank0 = 0;
     size_t rank_obj_start = 0, rank_obj_end = 0;
+    size_t rank0_obj_start = 0, rank0_obj_end = 0;
     while (arr.pos < arr.len) {
         j_skip_ws(&arr);
         if (arr.pos >= arr.len) {
@@ -348,6 +354,11 @@ int sparknet_parse_rank_config(
                 cfg_set_err(err, err_cap, "invalid integer \"rank\" in nodes.json");
                 return -1;
             }
+        }
+        if (node_rank == 0) {
+            found_rank0 = 1;
+            rank0_obj_start = obj_start;
+            rank0_obj_end = obj_end;
         }
         if (node_rank == rank) {
             if (found) {
@@ -485,6 +496,24 @@ int sparknet_parse_rank_config(
             } else {
                 ring4 = SPARKNET_TOPOLOGY_DIRECT;
             }
+        } else if (world == 3 && has_peer_hcas) {
+            if ((rank == 0 && peer_counts[1] > 0 && peer_counts[2] == 0) ||
+                (rank == 2 && peer_counts[1] > 0 && peer_counts[0] == 0)) {
+                ring4 = SPARKNET_TOPOLOGY_CHAIN3;
+            } else if (rank == 1 && found_rank0) {
+                /* Rank 1 has cables to both 0 and 2 in both a triangle and a
+                 * chain; check whether rank 0 reaches rank 2 directly. */
+                size_t r0_ph = 0;
+                if (j_find_field(json_text, rank0_obj_start, rank0_obj_end, "roce_peer_hcas", &r0_ph) == 0) {
+                    size_t r0_p2 = 0;
+                    int has_p2 = j_find_field(json_text, r0_ph, rank0_obj_end, "2", &r0_p2);
+                    ring4 = (has_p2 == 1) ? SPARKNET_TOPOLOGY_CHAIN3 : SPARKNET_TOPOLOGY_DIRECT;
+                } else {
+                    ring4 = SPARKNET_TOPOLOGY_DIRECT;
+                }
+            } else {
+                ring4 = SPARKNET_TOPOLOGY_DIRECT;
+            }
         } else {
             ring4 = SPARKNET_TOPOLOGY_DIRECT;
         }
@@ -495,6 +524,7 @@ int sparknet_parse_rank_config(
     for (int p = 0; p < world; p++) {
         if (p == rank) continue;
         if (ring4 == SPARKNET_TOPOLOGY_RING4 && p == (rank + 2) % world) continue;
+        if (ring4 == SPARKNET_TOPOLOGY_CHAIN3 && ((rank == 0 && p == 2) || (rank == 2 && p == 0))) continue;
         if (peer_counts[p] <= 0) {
             cfg_set_err(err, err_cap, "rank %d missing HCA route for adjacent peer %d", rank, p);
             return -1;

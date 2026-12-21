@@ -27,12 +27,13 @@ typedef enum sparknet_topology_e {
     SPARKNET_TOPOLOGY_DIRECT = 0,  /* direct / switched K_N */
     SPARKNET_TOPOLOGY_RING4  = 1,  /* 4-node switchless ring with host relay */
     SPARKNET_TOPOLOGY_MESH4  = 2,  /* 4-node full-mesh */
+    SPARKNET_TOPOLOGY_CHAIN3 = 3,  /* 3-node switchless open chain 0-1-2 with rank-1 host relay */
 } sparknet_topology_t;
 
 typedef struct sparknet_rank_config_s {
     int      world;
     int      rank;
-    int      ring4;          /* sparknet_topology_t: 0=direct, 1=ring4, 2=mesh4 */
+    int      ring4;          /* sparknet_topology_t: 0=direct, 1=ring4, 2=mesh4, 3=chain3 */
     int      n_hca;
     int      n_stripes;
     int      traffic_class;
@@ -47,7 +48,7 @@ typedef struct sparknet_rank_config_s {
  */
 int sparknet_parse_cidr_v4(const char *cidr, uint32_t *out_net_host, int *out_prefix);
 
-/* Parse a topology name ("auto", "direct", "switched", "ring4", "mesh4").
+/* Parse a topology name ("auto", "direct", "switched", "ring4", "mesh4", "chain3").
  * Returns 0 on success, -1 on unknown name.
  */
 int sparknet_parse_topology(const char *name, int *out_topology);

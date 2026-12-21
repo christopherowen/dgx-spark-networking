@@ -557,10 +557,18 @@ int roce_layout(int world, uint64_t slot_bytes, uint64_t *out) {
 
 uint64_t roce_blob_bytes(void) { return sizeof(roce_blob_t); }
 
-// Modes: 0 direct, 1 CPU relay, 2 NIC-forwarded mesh. Only mode 1 omits opposite QPs.
+// Modes: 0 direct, 1 ring4 CPU relay, 2 mesh4 NIC-forwarded, 3 chain3 CPU relay.
 static int adjacent(int world, int rank, int peer, int ring4) {
-    return peer != rank && (ring4 != 1 || peer == (rank + 1) % world ||
-                            peer == (rank + world - 1) % world);
+    if (peer == rank) {
+        return 0;
+    }
+    if (ring4 == 1) {
+        return peer == (rank + 1) % world || peer == (rank + world - 1) % world;
+    }
+    if (ring4 == 3) {
+        return peer == rank - 1 || peer == rank + 1;
+    }
+    return 1;
 }
 
 // The source GID of HCA h: the single IPv4 RoCE v2 entry of its port's GID
@@ -738,7 +746,8 @@ roce_ctx_t *roce_create(int world, int rank, const char *const *hca_names, int n
         n_stripes < 1 || n_stripes > ROCE_MAX_STRIPES || route_hca == NULL ||
         gid_network == NULL || gid_prefix == NULL ||
         traffic_class < 0 || traffic_class > 255 ||
-        (ring4 < 0 || ring4 > 2) || (ring4 && world != 4) ||
+        (ring4 < 0 || ring4 > 3) || ((ring4 == 1 || ring4 == 2) && world != 4) ||
+        (ring4 == 3 && world != 3) ||
         (n_stripes > 2 && (n_stripes != 4 || ring4 != 2 || n_hca != 4))) {
         snprintf(err, err_len, "invalid roce runtime geometry");
         return NULL;
@@ -1012,9 +1021,10 @@ static int flag_lanes(const roce_ctx_t *c) {
     return c->n_stripes * (c->ring4 == 1 ? 2 : 1);
 }
 
-static int post_fragment(roce_ctx_t *c, uint32_t seq,
-                         int origin, int p, uint8_t *send, int lane,
-                         uint64_t byte_offset, uint32_t stripe_bytes, int flag_lane) {
+static int post_fragment_at(roce_ctx_t *c, uint32_t seq,
+                            int origin, int p, uint8_t *src_buf, int lane,
+                            uint64_t remote_offset, uint32_t stripe_bytes,
+                            int flag_lane, uint64_t flag_suboff) {
     uint32_t slot = seq & 1u;
     uint32_t seq_copy = seq;
     {
@@ -1037,9 +1047,10 @@ static int post_fragment(roce_ctx_t *c, uint32_t seq,
             }
         }
         uint64_t remote = c->peer_addr[p];
+        uint64_t tag_copy = ((uint64_t)seq << 32) | 1ull;
         struct ibv_sge flag_sge = {
-            .addr = (uint64_t)(uintptr_t)&seq_copy,
-            .length = 4,
+            .addr = (uint64_t)(uintptr_t)(flag_suboff ? (const void *)&tag_copy : (const void *)&seq_copy),
+            .length = flag_suboff ? 8u : 4u,
             .lkey = 0,
         };
         struct ibv_send_wr flag_wr;
@@ -1052,7 +1063,7 @@ static int post_fragment(roce_ctx_t *c, uint32_t seq,
         flag_wr.wr.rdma.remote_addr =
             remote + c->flag_off +
             (((uint64_t)origin * ROCE_SLOTS + slot) * (uint64_t)flag_lanes(c) +
-             (uint64_t)flag_lane) * ROCE_FLAG_STRIDE;
+             (uint64_t)flag_lane) * ROCE_FLAG_STRIDE + flag_suboff;
         flag_wr.wr.rdma.rkey = c->peer_rkey[lane][p];
 
         struct ibv_send_wr data_wr;
@@ -1060,7 +1071,7 @@ static int post_fragment(roce_ctx_t *c, uint32_t seq,
         struct ibv_send_wr *first_wr = &flag_wr;
         if (stripe_bytes != 0) {
             data_sge = (struct ibv_sge){
-                .addr = (uint64_t)(uintptr_t)(send + byte_offset),
+                .addr = (uint64_t)(uintptr_t)src_buf,
                 .length = stripe_bytes,
                 .lkey = hca->mr->lkey,
             };
@@ -1076,7 +1087,7 @@ static int post_fragment(roce_ctx_t *c, uint32_t seq,
             data_wr.wr.rdma.remote_addr =
                 remote + c->recv_off +
                 ((uint64_t)origin * ROCE_SLOTS + slot) * c->slot_bytes +
-                byte_offset;
+                remote_offset;
             data_wr.wr.rdma.rkey = c->peer_rkey[lane][p];
             first_wr = &data_wr;
         }
@@ -1090,6 +1101,13 @@ static int post_fragment(roce_ctx_t *c, uint32_t seq,
         hca->bytes_posted += stripe_bytes;
     }
     return 0;
+}
+
+static int post_fragment(roce_ctx_t *c, uint32_t seq,
+                         int origin, int p, uint8_t *send, int lane,
+                         uint64_t byte_offset, uint32_t stripe_bytes, int flag_lane) {
+    return post_fragment_at(c, seq, origin, p, send + byte_offset, lane,
+                            byte_offset, stripe_bytes, flag_lane, 0u);
 }
 
 static int post_chunk_progress(roce_ctx_t *c, uint32_t seq,
@@ -1340,7 +1358,9 @@ static void stripe_range(uint32_t nbytes, int width, int lane,
 static int post_path(roce_ctx_t *c, uint32_t seq, uint32_t nbytes,
                      int origin, int p, uint8_t *send, int lane) {
     int width = peer_width(c->world, c->rank, p, c->n_stripes);
-    int slice = c->ring4 ? lane : (int)(((uint32_t)lane + seq + (uint32_t)origin + (uint32_t)p) % (uint32_t)width);
+    int slice = (c->ring4 == 1 || c->ring4 == 3)
+        ? lane
+        : (int)(((uint32_t)lane + seq + (uint32_t)origin + (uint32_t)p) % (uint32_t)width);
     uint32_t offset, packs;
     stripe_range(nbytes, width, slice, &offset, &packs);
     return post_fragment(c, seq, origin, p, send, lane,
@@ -1491,6 +1511,94 @@ static inline int relay_both_directions(roce_ctx_t *c, uint32_t seq, uint32_t nb
     return relay_both_directions_mode(c, seq, nbytes, 0, 0);
 }
 
+// 3-node open chain (0 - 1 - 2): rank 1 relays rank 0 -> rank 2 and rank 2 -> rank 0.
+// In flood mode each origin lands in rank 1's recv[origin][slot] with flag[origin][slot][lane].
+// In exchange mode origin 0 stages chunk[2] into rank 1's unused self-slot recv[1][slot] + 0
+// with flag[1][slot][lane] + 0, and origin 2 stages chunk[0] into recv[1][slot] + nbytes with
+// flag[1][slot][lane] + 64 (disjoint cache line); rank 1 forwards both into the end ranks'
+// recv[origin][slot] with flag[origin][slot][lane] + 0, so GPU flag waits match direct mode.
+static int relay_chain3_mode(roce_ctx_t *c, uint32_t seq, uint32_t nbytes,
+                             int exchange, int single_lane) {
+    if (c->rank != 1) {
+        return 0;
+    }
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    volatile uint32_t *ctrl = (volatile uint32_t *)(c->region + c->ctrl_off);
+    const int64_t limit_ns = 1000LL * (int64_t)__atomic_load_n(&ctrl[ROCE_CTRL_TIMEOUT_WORD], __ATOMIC_RELAXED);
+    const int active_stripes = single_lane ? 1 : c->n_stripes;
+    unsigned pending = (1u << (2 * active_stripes)) - 1u;
+    for (unsigned spins = 0;; spins++) {
+        if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
+            snprintf(c->err, sizeof(c->err), "chain3 relay stopped at seq %u: the runtime is closing", seq);
+            return -1;
+        }
+        uint32_t failed = __atomic_load_n(&ctrl[2], __ATOMIC_ACQUIRE);
+        if (failed != 0) {
+            snprintf(c->err, sizeof(c->err),
+                     "chain3 relay stopped at seq %u: this rank's collective at seq %u timed out", seq, failed);
+            return -1;
+        }
+        for (int fragment = 0; fragment < 2 * active_stripes; fragment++) {
+            unsigned bit = 1u << fragment;
+            if (!(pending & bit)) continue;
+            int direction = fragment % 2, lane = fragment / 2;
+            int origin = direction == 0 ? 0 : 2;
+            int destination = direction == 0 ? 2 : 0;
+            int stage_slot = exchange ? 1 : origin;
+            uint64_t flag_suboff = (exchange && direction == 1) ? 64u : 0u;
+            uint8_t *flag_base = c->region + c->flag_off +
+                (((size_t)stage_slot * ROCE_SLOTS + (seq & 1u)) * (size_t)flag_lanes(c) + (size_t)lane) * ROCE_FLAG_STRIDE +
+                flag_suboff;
+            uint32_t observed;
+            if (flag_suboff) {
+                uint64_t tv = __atomic_load_n((uint64_t *)flag_base, __ATOMIC_ACQUIRE);
+                if (tv == 0ull) continue;
+                observed = (uint32_t)(tv >> 32);
+            } else {
+                observed = __atomic_load_n((uint32_t *)flag_base, __ATOMIC_ACQUIRE);
+            }
+            if ((int32_t)(observed - seq) > 0) {
+                snprintf(c->err, sizeof(c->err), "chain3 relay slot overwritten: rank %d seq %u saw %u",
+                         origin, seq, observed);
+                return -1;
+            }
+            if (observed != seq) continue;
+#if defined(__aarch64__)
+            __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+            __asm__ volatile("lfence" ::: "memory");
+#else
+            __sync_synchronize();
+#endif
+            uint32_t offset, packs;
+            stripe_range(nbytes, active_stripes, lane, &offset, &packs);
+            uint64_t byte_off = (uint64_t)offset * 16u;
+            uint32_t rel_bytes = packs * 16u;
+            uint64_t stage_off = (exchange && direction == 1) ? (uint64_t)nbytes : 0u;
+            uint8_t *received = c->region + c->recv_off +
+                ((size_t)stage_slot * ROCE_SLOTS + (seq & 1u)) * c->slot_bytes + stage_off;
+            if (post_fragment_at(c, seq, origin, destination, received + byte_off, lane,
+                                 byte_off, rel_bytes, lane, 0u) != 0)
+                return -1;
+            pending &= ~bit;
+        }
+        if (!pending) return 0;
+        if ((spins & 63u) == 0) {
+            for (int h = 0; h < c->n_hca; h++)
+                if (drain_cq(c, h) != 0) return -1;
+        }
+        if ((spins & 4095u) == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec >= limit_ns) {
+                snprintf(c->err, sizeof(c->err), "chain3 relay timed out after %.3f s: seq %u pending 0x%x",
+                         (double)limit_ns / 1e9, seq, pending);
+                return -1;
+            }
+        }
+    }
+}
+
 static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
     int exchange = (raw_nbytes & ROCE_MODE_EXCHANGE) != 0;
     int single_lane = ((raw_nbytes & ROCE_MODE_SINGLE_LANE) != 0) && !c->mesh_rotate;
@@ -1523,6 +1631,22 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
     } else {
         int active_stripes = single_lane ? 1 : c->n_stripes;
         int exchange_chained_direct = 0;
+        if (c->ring4 == 3 && exchange && (c->rank == 0 || c->rank == 2)) {
+            // Post the far end's chunk to rank 1's unused self-receive slot first
+            // so rank 1 can relay hop 2 while the direct chunk streams on the same QP.
+            int far_peer = (c->rank == 0) ? 2 : 0;
+            uint8_t *far_send = send + (size_t)far_peer * nbytes;
+            uint64_t stage_off = (c->rank == 2) ? (uint64_t)nbytes : 0u;
+            uint64_t flag_suboff = (c->rank == 2) ? 64u : 0u;
+            for (int lane = 0; lane < active_stripes; lane++) {
+                uint32_t offset, packs;
+                stripe_range(nbytes, active_stripes, lane, &offset, &packs);
+                uint64_t byte_off = (uint64_t)offset * 16u;
+                if (post_fragment_at(c, seq, 1, 1, far_send + byte_off, lane,
+                                     stage_off + byte_off, packs * 16u, lane, flag_suboff) != 0)
+                    return -1;
+            }
+        }
         if (c->ring4 == 1 && exchange) {
             // Post the opposite rank's two disjoint halves first so the
             // neighbours can relay hop 2 while the direct neighbour payloads
@@ -1733,6 +1857,9 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t raw_nbytes) {
     trace_mark(c, seq, TRACE_POSTED);
     if (c->ring4 == 1) {
         if (relay_both_directions_mode(c, seq, nbytes, exchange, single_lane) != 0) return -1;
+        trace_mark(c, seq, TRACE_RELAYED);
+    } else if (c->ring4 == 3 && c->rank == 1) {
+        if (relay_chain3_mode(c, seq, nbytes, exchange, single_lane) != 0) return -1;
         trace_mark(c, seq, TRACE_RELAYED);
     }
     c->ops_posted += 1;
@@ -3596,6 +3723,16 @@ static int mesh_open_hca(roce_mesh_t *m, int h, const char *name,
 int roce_mesh_abi_version(void) { return (int)ROCE_MESH_ABI_VERSION; }
 int roce_mesh_blob_size(void) { return (int)sizeof(roce_mesh_blob_t); }
 
+static inline int mesh_uses_dir(const roce_mesh_t *m) {
+    return m->ring4 == 1 || m->ring4 == 3;
+}
+
+static inline int mesh_is_relayed_peer(const roce_mesh_t *m, int peer) {
+    if (m->ring4 == 1) return peer == (m->rank ^ 2);
+    if (m->ring4 == 3) return (m->rank == 0 && peer == 2) || (m->rank == 2 && peer == 0);
+    return 0;
+}
+
 roce_mesh_t *roce_mesh_create(
     int rank, int world, int ring4,
     void *slab_ptr, size_t slab_bytes,
@@ -3612,8 +3749,10 @@ roce_mesh_t *roce_mesh_create(
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "invalid roce_mesh_create args");
         return NULL;
     }
-    if ((ring4 != 0 && ring4 != 1) || (ring4 == 1 && world != 4)) {
-        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "roce_mesh ring4 must be 0, or 1 with world == 4");
+    if ((ring4 != 0 && ring4 != 1 && ring4 != 3) ||
+        (ring4 == 1 && world != 4) ||
+        (ring4 == 3 && world != 3)) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "roce_mesh ring4 must be 0, 1 (world == 4), or 3 (world == 3)");
         return NULL;
     }
     roce_mesh_t *m = (roce_mesh_t *)calloc(1, sizeof(*m));
@@ -3632,14 +3771,19 @@ roce_mesh_t *roce_mesh_create(
     atomic_store_explicit(&m->relay_parked, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->worker_parked, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->mesh_wake_epoch, 0u, memory_order_relaxed);
-    m->dir_peer[0] = (rank + 1) & 3; /* CW */
-    m->dir_peer[1] = (rank + 3) & 3; /* CCW */
+    if (ring4 == 3) {
+        m->dir_peer[0] = (rank + 1 < world) ? (rank + 1) : -1; /* right: 0->1, 1->2 */
+        m->dir_peer[1] = (rank > 0) ? (rank - 1) : -1;         /* left:  1->0, 2->1 */
+    } else {
+        m->dir_peer[0] = (rank + 1) & 3; /* CW */
+        m->dir_peer[1] = (rank + 3) & 3; /* CCW */
+    }
 
     m->ctrl_rx_off = 0u;
     m->ctrl_tx_off = m->ctrl_rx_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
     m->ctrl_fwd_off = m->ctrl_tx_off + (size_t)ROCE_MESH_MAX_WORLD * ROCE_MESH_CTRL_SLOT_BYTES;
     size_t off = m->ctrl_fwd_off + (size_t)ROCE_MESH_CTRL_SLOTS * ROCE_MESH_CTRL_SLOT_BYTES;
-    if (ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         size_t desc_bytes = (2u * (size_t)ROCE_MESH_RELAY_SLOTS * sizeof(roce_mesh_relay_desc_t) + 4095u) & ~(size_t)4095u;
         m->relay_desc_off = off;
         off += desc_bytes;
@@ -3657,7 +3801,7 @@ roce_mesh_t *roce_mesh_create(
     memset(aux_ptr, 0, m->aux_bytes);
     m->aux_buf = (uint8_t *)aux_ptr;
 
-    if (ring4 == 1) {
+    if (ring4 == 1 || (ring4 == 3 && rank == 1)) {
         const char *cpu_env = getenv("SPARKNET_ROCE_MESH_RELAY_CPU");
         if (!cpu_env || !cpu_env[0]) cpu_env = "fast";
         int ncpu = resolve_proxy_cpus_claimed(cpu_env, m->proxy_cpu_mask,
@@ -3693,14 +3837,15 @@ roce_mesh_t *roce_mesh_create(
         blob.mtu[h] = (uint32_t)m->hca[h].mtu;
     }
 
-    if (ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         for (int dir = 0; dir < 2; dir++) {
             int p = m->dir_peer[dir];
+            if (p < 0) continue;
             for (int r = 0; r < 2; r++) {
                 int lane = (r < n_stripes) ? r : 0;
                 int h = route_hca[p * n_stripes + lane];
                 if (h < 0 || h >= n_hca) {
-                    snprintf(m->err, sizeof(m->err), "invalid ring4 neighbor HCA %d for peer %d rail %d", h, p, r);
+                    snprintf(m->err, sizeof(m->err), "invalid neighbor HCA %d for peer %d rail %d", h, p, r);
                     goto fail;
                 }
                 m->dir_hca[dir][r] = h;
@@ -3780,9 +3925,10 @@ int roce_mesh_connect(roce_mesh_t *m, const void *all_blobs, size_t blobs_bytes)
         m->peer_aux_addr[p] = all[p].aux_addr;
     }
 
-    if (m->ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         for (int dir = 0; dir < 2; dir++) {
             int nb = m->dir_peer[dir];
+            if (nb < 0) continue;
             int peer_dir = dir ^ 1;
             for (int r = 0; r < 2; r++) {
                 int lh = m->dir_hca[dir][r];
@@ -4163,7 +4309,7 @@ static void *mesh_relay_main(void *arg) {
 
 int roce_mesh_start(roce_mesh_t *m) {
     if (!m) return -1;
-    if (m->ring4 == 0) return 0;
+    if (m->ring4 == 0 || (m->ring4 == 3 && m->rank != 1)) return 0;
     if (atomic_load_explicit(&m->running, memory_order_acquire)) return 0;
     atomic_store_explicit(&m->relay_parked, 0u, memory_order_release);
     atomic_store_explicit(&m->failed, 0, memory_order_release);
@@ -4231,10 +4377,10 @@ int roce_mesh_post_direct_write(
     }
     uint32_t r = rail & 1u;
 
-    /* 2-hop pipelined relay path for ring4 opposite rank (rank ^ 2). */
-    if (m->ring4 == 1 && peer_rank == (m->rank ^ 2)) {
+    /* 2-hop pipelined relay path for ring4 opposite rank or chain3 far end. */
+    if (mesh_is_relayed_peer(m, peer_rank)) {
         mesh_wake(m);
-        int dir = (int)r; /* rail 0 -> CW (FWD_CW), rail 1 -> CCW (FWD_CCW) */
+        int dir = (m->ring4 == 3) ? (m->rank == 0 ? 0 : 1) : (int)r;
         int nb = m->dir_peer[dir];
         roce_mesh_hca_t *hca = &m->hca[m->dir_hca[dir][0]];
         _Atomic uint64_t *credit_ptr =
@@ -4337,7 +4483,7 @@ int roce_mesh_post_direct_write(
     struct ibv_qp *qp = NULL;
     roce_mesh_hca_t *hca = NULL;
     uint32_t remote_rkey = 0u;
-    if (m->ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
         qp = m->dir_direct_qp[dir][r];
         hca = &m->hca[m->dir_hca[dir][r]];
@@ -4398,8 +4544,8 @@ int roce_mesh_poll_direct_send_cq(
         return -1;
     }
     uint32_t r = rail & 1u;
-    if (m->ring4 == 1 && peer_rank == (m->rank ^ 2)) {
-        int dir = (int)r;
+    if (mesh_is_relayed_peer(m, peer_rank)) {
+        int dir = (m->ring4 == 3) ? (m->rank == 0 ? 0 : 1) : (int)r;
         if (mesh_drain_hop1_cq(m, dir) < 0) return -1;
         int out = 0;
         while (out < max_cqes && m->relay_done_head[dir] != m->relay_done_tail[dir]) {
@@ -4409,7 +4555,7 @@ int roce_mesh_poll_direct_send_cq(
         return out;
     }
     struct ibv_cq *cq = NULL;
-    if (m->ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
         cq = m->dir_direct_cq[dir][r];
     } else {
@@ -4451,7 +4597,7 @@ int roce_mesh_post_ctrl_send(
     roce_mesh_hca_t *hca = NULL;
     uint64_t rbase = 0u;
     uint32_t rrkey = 0u;
-    if (m->ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         mesh_wake(m);
         if (peer_rank == 2) {
             int nb = m->dir_peer[0]; /* Rank 1 */
@@ -4523,7 +4669,7 @@ int roce_mesh_wait_ctrl_send(roce_mesh_t *m, int peer_rank, uint32_t seq, int ti
         return -1;
     }
     struct ibv_cq *cq = NULL;
-    if (m->ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         int dir = (peer_rank == 2 || peer_rank == m->dir_peer[0]) ? 0 : 1;
         cq = m->dir_ctrl_cq[dir];
     } else {
@@ -4586,7 +4732,7 @@ int roce_mesh_try_poll_ctrl_recv(
     _Atomic uint64_t *tr = (_Atomic uint64_t *)(slot_ptr + ROCE_MESH_CTRL_TRAILER_OFF);
     uint64_t tval = atomic_load_explicit(tr, memory_order_acquire);
     if ((uint32_t)tval != (expected_seq + 1u)) {
-        if (m->ring4 == 1 && atomic_load_explicit(&m->relay_parked, memory_order_relaxed) != 0u) {
+        if (mesh_uses_dir(m) && atomic_load_explicit(&m->relay_parked, memory_order_relaxed) != 0u) {
             mesh_wake(m);
         }
         return 0;
@@ -4632,7 +4778,7 @@ static int mesh_post_direct_raw(
     struct ibv_qp *qp = NULL;
     roce_mesh_hca_t *hca = NULL;
     uint32_t remote_rkey = 0u;
-    if (m->ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
         qp = m->dir_direct_qp[dir][r];
         hca = &m->hca[m->dir_hca[dir][r]];
@@ -4692,7 +4838,7 @@ static int mesh_drain_direct_cq_exact(
     if (needed <= 0) return 0;
     uint32_t r = rail & 1u;
     struct ibv_cq *cq = NULL;
-    if (m->ring4 == 1) {
+    if (mesh_uses_dir(m)) {
         int dir = (peer_rank == m->dir_peer[0]) ? 0 : 1;
         cq = m->dir_direct_cq[dir][r];
     } else {
@@ -4974,6 +5120,85 @@ int roce_mesh_exchange_alltoall(
         return 0;
     }
 
+    if (m->ring4 == 3) {
+        mesh_wake(m);
+        int far_peer = (m->rank == 0) ? 2 : (m->rank == 2 ? 0 : -1);
+        for (int r = 0; r < n_rails; r++) {
+            for (int d = 0; d < 2; d++) {
+                int p = m->dir_peer[d];
+                if (p < 0) continue;
+                size_t lo = send_off + (size_t)p * peer_stride + r_off[r];
+                size_t ro = recv_off + (size_t)m->rank * peer_stride + r_off[r];
+                size_t fo = flag_off + (size_t)m->rank * 16u + (size_t)r * 8u;
+                if (mesh_post_direct_raw(m, p, (uint32_t)r, lo, ro, r_len[r], 1, fo, seq, 1, seq) != 0) {
+                    return -1;
+                }
+            }
+        }
+        if (far_peer >= 0) {
+            size_t lo = send_off + (size_t)far_peer * peer_stride;
+            size_t ro = recv_off + (size_t)m->rank * peer_stride;
+            size_t fo = flag_off + (size_t)m->rank * 16u;
+            if (roce_mesh_post_direct_write(m, far_peer, 0u, lo, ro, peer_bytes, fo, seq, seq) != 0) {
+                return -1;
+            }
+        }
+        for (int p = 0; p < m->world; p++) {
+            if (p == m->rank) continue;
+            if (p == far_peer) {
+                wait_offs[n_wait++] = flag_off + (size_t)p * 16u;
+            } else {
+                for (int r = 0; r < n_rails; r++) {
+                    wait_offs[n_wait++] = flag_off + (size_t)p * 16u + (size_t)r * 8u;
+                }
+            }
+        }
+        if (mesh_wait_flags_eq(m, wait_offs, n_wait, seq, timeout_ms) != 0) return -1;
+        if (far_peer >= 0) {
+            /* Signal rank 1 that our 2-hop relay completed so rank 1 cannot
+             * enter seq+1 and overwrite recv[1]/flag[1] while we still wait. */
+            size_t ack_off = flag_off + 64u + (size_t)m->rank * 8u;
+            if (mesh_post_direct_raw(m, 1, 0u, 0u, 0u, 0u, 1, ack_off, seq, 1, seq) != 0) {
+                return -1;
+            }
+        }
+        for (int r = 0; r < n_rails; r++) {
+            for (int d = 0; d < 2; d++) {
+                int p = m->dir_peer[d];
+                if (p < 0) continue;
+                int expected_cqes = (far_peer >= 0 && p == 1 && r == 0) ? 2 : 1;
+                if (mesh_drain_direct_cq_exact(m, p, (uint32_t)r, expected_cqes, timeout_ms) != 0) return -1;
+            }
+        }
+        if (m->rank == 1) {
+            size_t ack_offs[2] = {flag_off + 64u, flag_off + 64u + 16u};
+            if (mesh_wait_flags_eq(m, ack_offs, 2, seq, timeout_ms) != 0) return -1;
+        }
+        if (far_peer >= 0) {
+            uint64_t deadline = (timeout_ms > 0)
+                ? (idle_now_ns() + (uint64_t)timeout_ms * 1000000ull)
+                : 0u;
+            int got = 0;
+            uint32_t spins = 0u;
+            while (got < 1) {
+                uint64_t ids[16];
+                int n = roce_mesh_poll_direct_send_cq(m, far_peer, 0u, ids, 16);
+                if (n < 0) return -1;
+                got += n;
+                if (got < 1 && (++spins & 4095u) == 0u) {
+                    if (atomic_load_explicit(&m->failed, memory_order_acquire)) return -1;
+                    if (deadline && idle_now_ns() > deadline) {
+                        snprintf(m->err, sizeof(m->err), "chain3 exchange hop1 CQ timeout seq=%llu",
+                                 (unsigned long long)seq);
+                        atomic_store_explicit(&m->failed, 1, memory_order_release);
+                        return -1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
     /* ring4 == 0: 1-hop direct dual-rail to all 3 peers. */
     for (int r = 0; r < n_rails; r++) {
         for (int p = 0; p < m->world; p++) {
@@ -5059,6 +5284,52 @@ static inline int mesh_flags_ge(roce_mesh_t *m, size_t f0, size_t f1, int n_rail
         if (atomic_load_explicit(p1, memory_order_acquire) < fval) return 0;
     }
     return 1;
+}
+
+static inline int mesh_post_ag_chain3_wave(
+    roce_mesh_t *m,
+    int dir,
+    int peer,
+    int src,
+    int from_send,
+    int n_rails,
+    const roce_mesh_seg_t *segs,
+    int n_segs,
+    size_t w_idx,
+    size_t wave_bytes,
+    size_t step_flag_base,
+    uint64_t fval
+) {
+    size_t f_off0 = step_flag_base + (dir == 0 ? 0u : 16u);
+    size_t f_off1 = step_flag_base + (dir == 0 ? 8u : 24u);
+    for (int si = 0; si < n_segs; si++) {
+        int is_last = (si == n_segs - 1);
+        size_t nb = (size_t)segs[si].nbytes;
+        size_t st = (size_t)segs[si].stride;
+        size_t w_off = (wave_bytes > 0u) ? (w_idx * wave_bytes) : 0u;
+        if (w_off > nb) w_off = nb;
+        size_t w_len = nb - w_off;
+        if (wave_bytes > 0u && w_len > wave_bytes) w_len = wave_bytes;
+
+        size_t base_lo = (size_t)(from_send ? segs[si].send_off : segs[si].recv_off) +
+                         (size_t)src * st + w_off;
+        size_t base_ro = (size_t)segs[si].recv_off +
+                         (size_t)src * st + w_off;
+
+        if (n_rails == 2) {
+            size_t q0 = (w_len >= 128u) ? mesh_align64(w_len / 2u) : w_len;
+            if (q0 > w_len) q0 = w_len;
+            size_t q1 = w_len - q0;
+            if (mesh_post_direct_raw(m, peer, 0u, base_lo, base_ro, q0,
+                                     is_last, f_off0, fval, is_last, fval) != 0) return -1;
+            if (mesh_post_direct_raw(m, peer, 1u, base_lo + q0, base_ro + q0, q1,
+                                     is_last, f_off1, fval, is_last, fval) != 0) return -1;
+        } else {
+            if (mesh_post_direct_raw(m, peer, 0u, base_lo, base_ro, w_len,
+                                     is_last, f_off0, fval, is_last, fval) != 0) return -1;
+        }
+    }
+    return 0;
 }
 
 int roce_mesh_allgather_ring(
@@ -5199,6 +5470,161 @@ int roce_mesh_allgather_ring(
                     }
                 }
             }
+        }
+        return 0;
+    }
+
+    if (m->ring4 == 3) {
+        mesh_wake(m);
+        /* Wave-pipelined 2-step dual-rail open-chain AllGather (0 - 1 - 2).
+         * Capped at 4 waves so every wave owns dedicated step-0 and step-1 flag
+         * slots inside ROCE_MESH_OP_FLAG_STRIDE with zero intra-op slot reuse.
+         */
+        size_t max_nb = 0u;
+        for (int si = 0; si < n_segs; si++) {
+            if ((size_t)segs[si].nbytes > max_nb) max_nb = (size_t)segs[si].nbytes;
+        }
+        size_t wave_bytes = ROCE_MESH_AG_WAVE_BYTES;
+        size_t n_waves = 1u;
+        if (wave_bytes > 0u && max_nb > wave_bytes) {
+            n_waves = (max_nb + wave_bytes - 1u) / wave_bytes;
+            if (n_waves > 4u) {
+                wave_bytes = mesh_align64((max_nb + 3u) / 4u);
+                n_waves = (max_nb + wave_bytes - 1u) / wave_bytes;
+            }
+        } else {
+            wave_bytes = 0u;
+        }
+
+        int cq_posted[2][2] = {{0, 0}, {0, 0}};
+        int cq_drained[2][2] = {{0, 0}, {0, 0}};
+        uint8_t fwd_posted[2][4];
+        memset(fwd_posted, 0, sizeof(fwd_posted));
+
+        /* Step 0: every rank sends its own shard along every valid neighbor direction. */
+        for (size_t w = 0; w < n_waves; w++) {
+            uint64_t fval = (seq << 16) | (uint64_t)(w + 1u);
+            size_t fb0 = flag_off + (w * 3u + 0u) * 64u;
+            for (int dir = 0; dir < 2; dir++) {
+                int peer = m->dir_peer[dir];
+                if (peer < 0) continue;
+                if (mesh_post_ag_chain3_wave(
+                        m, dir, peer, m->rank, 1, n_rails, segs, n_segs,
+                        w, wave_bytes, fb0, fval) != 0) {
+                    return -1;
+                }
+                for (int r = 0; r < n_rails; r++) cq_posted[dir][r]++;
+            }
+        }
+
+        uint64_t deadline = (timeout_ms > 0)
+            ? (idle_now_ns() + (uint64_t)timeout_ms * 1000000ull)
+            : 0u;
+        uint32_t spins = 0u;
+        for (;;) {
+            int progressed = 0;
+            int all_done = 1;
+            for (int dir = 0; dir < 2; dir++) {
+                int peer = m->dir_peer[dir];
+                if (peer < 0) continue;
+                for (int r = 0; r < n_rails; r++) {
+                    if (cq_drained[dir][r] < cq_posted[dir][r]) {
+                        uint64_t ids[16];
+                        int got = roce_mesh_poll_direct_send_cq(m, peer, (uint32_t)r, ids, 16);
+                        if (got < 0) return -1;
+                        if (got > 0) {
+                            cq_drained[dir][r] += got;
+                            progressed = 1;
+                        }
+                    }
+                }
+            }
+            for (size_t w = 0; w < n_waves; w++) {
+                uint64_t fval = (seq << 16) | (uint64_t)(w + 1u);
+                size_t fb0 = flag_off + (w * 3u + 0u) * 64u;
+                size_t fb1 = flag_off + (w * 3u + 1u) * 64u;
+                if (m->rank == 0) {
+                    /* Receive shard[1] (step 0 from dir=1 of rank 1) and shard[2] (step 1). */
+                    if (!mesh_flags_ge(m, fb0 + 16u, fb0 + 24u, n_rails, fval) ||
+                        !mesh_flags_ge(m, fb1 + 16u, fb1 + 24u, n_rails, fval)) {
+                        all_done = 0;
+                    }
+                } else if (m->rank == 2) {
+                    /* Receive shard[1] (step 0 from dir=0 of rank 1) and shard[0] (step 1). */
+                    if (!mesh_flags_ge(m, fb0 + 0u, fb0 + 8u, n_rails, fval) ||
+                        !mesh_flags_ge(m, fb1 + 0u, fb1 + 8u, n_rails, fval)) {
+                        all_done = 0;
+                    }
+                } else {
+                    /* Rank 1 receives shard[0] (fb0 + 0/8) -> forwards to rank 2 (dir=0, fb1 + 0/8)
+                     * and receives shard[2] (fb0 + 16/24) -> forwards to rank 0 (dir=1, fb1 + 16/24). */
+                    if (!fwd_posted[0][w]) {
+                        if (mesh_flags_ge(m, fb0 + 0u, fb0 + 8u, n_rails, fval)) {
+                            if (mesh_post_ag_chain3_wave(
+                                    m, 0, m->dir_peer[0], 0, 0, n_rails, segs, n_segs,
+                                    w, wave_bytes, fb1, fval) != 0) {
+                                return -1;
+                            }
+                            fwd_posted[0][w] = 1;
+                            for (int r = 0; r < n_rails; r++) cq_posted[0][r]++;
+                            progressed = 1;
+                        } else {
+                            all_done = 0;
+                        }
+                    }
+                    if (!fwd_posted[1][w]) {
+                        if (mesh_flags_ge(m, fb0 + 16u, fb0 + 24u, n_rails, fval)) {
+                            if (mesh_post_ag_chain3_wave(
+                                    m, 1, m->dir_peer[1], 2, 0, n_rails, segs, n_segs,
+                                    w, wave_bytes, fb1, fval) != 0) {
+                                return -1;
+                            }
+                            fwd_posted[1][w] = 1;
+                            for (int r = 0; r < n_rails; r++) cq_posted[1][r]++;
+                            progressed = 1;
+                        } else {
+                            all_done = 0;
+                        }
+                    }
+                }
+            }
+            if (all_done) break;
+            if (!progressed && (++spins & 4095u) == 0u) {
+                if (atomic_load_explicit(&m->failed, memory_order_acquire)) return -1;
+                if (deadline && idle_now_ns() > deadline) {
+                    snprintf(m->err, sizeof(m->err),
+                             "roce_mesh_allgather_ring(chain3) timeout seq=%llu rank=%d",
+                             (unsigned long long)seq, m->rank);
+                    atomic_store_explicit(&m->failed, 1, memory_order_release);
+                    return -1;
+                }
+            }
+        }
+        if (m->rank != 1) {
+            /* Signal rank 1 that all waves have landed so rank 1 cannot enter
+             * seq+1 and overwrite recv[1] before end ranks observe seq. */
+            int ack_dir = (m->rank == 0) ? 0 : 1;
+            size_t ack_off = flag_off + 768u + (size_t)m->rank * 8u;
+            if (mesh_post_direct_raw(m, 1, 0u, 0u, 0u, 0u, 1, ack_off, seq, 1, seq) != 0) {
+                return -1;
+            }
+            cq_posted[ack_dir][0]++;
+        }
+        for (int dir = 0; dir < 2; dir++) {
+            int peer = m->dir_peer[dir];
+            if (peer < 0) continue;
+            for (int r = 0; r < n_rails; r++) {
+                int rem = cq_posted[dir][r] - cq_drained[dir][r];
+                if (rem > 0) {
+                    if (mesh_drain_direct_cq_exact(m, peer, (uint32_t)r, rem, timeout_ms) != 0) {
+                        return -1;
+                    }
+                }
+            }
+        }
+        if (m->rank == 1) {
+            size_t ack_offs[2] = {flag_off + 768u, flag_off + 768u + 16u};
+            if (mesh_wait_flags_eq(m, ack_offs, 2, seq, timeout_ms) != 0) return -1;
         }
         return 0;
     }

@@ -25,17 +25,19 @@ SCHEMA_VERSION = 1
 TRANSPORTS = (
     "oneshot-direct",   # 2 or 3 nodes, every pair cabled; one-shot direct + NCCL
     "nccl-direct",        # 2 or 3 nodes, every pair cabled; NCCL only
+    "oneshot-chain3",   # 3 nodes in an open chain (0-1-2); one-shot rank-1 relay + NCCL/DirectMesh
     "oneshot-ring4",    # 4 nodes in a loop; one-shot host relay + NCCL ring
     "nccl-ring",          # 4 nodes in a loop; NCCL ring only
     "oneshot-mesh4",    # 4 nodes in a loop; one-shot over NIC forwarding + NCCL ring
     "oneshot-switched", # 2..16 nodes through a switch; one-shot direct + NCCL
     "nccl-switched",      # 2..16 nodes through a switch; NCCL only
 )
+CHAIN_TRANSPORTS = ("oneshot-chain3",)
 RING_TRANSPORTS = ("nccl-ring", "oneshot-ring4", "oneshot-mesh4")
 DIRECT_TRANSPORTS = ("oneshot-direct", "nccl-direct")
 SWITCHED_TRANSPORTS = ("oneshot-switched", "nccl-switched")
-CABLED_TRANSPORTS = DIRECT_TRANSPORTS + RING_TRANSPORTS
-ONESHOT_TRANSPORTS = ("oneshot-direct", "oneshot-ring4", "oneshot-mesh4", "oneshot-switched")
+CABLED_TRANSPORTS = DIRECT_TRANSPORTS + CHAIN_TRANSPORTS + RING_TRANSPORTS
+ONESHOT_TRANSPORTS = ("oneshot-direct", "oneshot-chain3", "oneshot-ring4", "oneshot-mesh4", "oneshot-switched")
 MAX_SWITCHED_NODES = 16  # the proxy's ROCE_MAX_PEERS
 # DSCP 26 with ECN-capable transport, ECT(0): (26 << 2) | 2. A switch puts it in
 # its lossless class; cabled links have no switch and send 0, the default.
@@ -81,9 +83,11 @@ def head_node(nodes: dict) -> dict:
 
 
 def fabric_kind(transport: str, node_count: int) -> str:
-    """``direct2``, ``triangle3``, ``ring4``, ``mesh4`` or ``switched``."""
+    """``direct2``, ``triangle3``, ``chain3``, ``ring4``, ``mesh4`` or ``switched``."""
     if transport in SWITCHED_TRANSPORTS:
         return "switched"
+    if transport in CHAIN_TRANSPORTS:
+        return "chain3"
     if transport == "oneshot-mesh4":
         return "mesh4"
     if transport in RING_TRANSPORTS:
@@ -102,11 +106,13 @@ def traffic_class(transport: str) -> int | None:
 
 def roce_topology(transport: str) -> str:
     """The runtime routing mode (``SPARKNET_ROCE_TOPOLOGY``) for a transport."""
-    return {"oneshot-ring4": "ring4", "oneshot-mesh4": "mesh4"}.get(transport, "direct")
+    return {"oneshot-chain3": "chain3", "oneshot-ring4": "ring4", "oneshot-mesh4": "mesh4"}.get(transport, "direct")
 
 
 def expected_peers(count: int, rank: int, transport: str) -> set[int]:
     """Ranks a node must have a physical route to under a cabled ``transport``."""
+    if transport in CHAIN_TRANSPORTS:
+        return {p for p in (rank - 1, rank + 1) if 0 <= p < count}
     if transport in RING_TRANSPORTS:
         return {(rank - 1) % count, (rank + 1) % count}
     return set(range(count)) - {rank}
@@ -177,6 +183,9 @@ def problems(nodes: dict, transport: str, *, mesh_paths: int = 2) -> list[str]:
     if transport in SWITCHED_TRANSPORTS:
         if not 2 <= count <= MAX_SWITCHED_NODES:
             errors.append(f"a switched fabric takes 2 to {MAX_SWITCHED_NODES} nodes, got {count}")
+    elif transport in CHAIN_TRANSPORTS:
+        if count != 3:
+            errors.append(f"{transport} requires exactly three nodes in an open chain, got {count}")
     elif transport in RING_TRANSPORTS:
         if count != 4:
             errors.append(f"{transport} requires exactly four nodes in a cable loop, got {count}")
@@ -276,7 +285,7 @@ def _cabled_problems(by_rank: dict[int, dict], count: int, transport: str) -> li
             back = reverse.get(str(rank)) if isinstance(reverse, dict) else None
             if not isinstance(back, list) or len(back) != len(hcas):
                 errors.append(f"{name}: link to rank {peer} must have reciprocal stripe counts")
-            if transport in RING_TRANSPORTS or "roce_subnets" in node:
+            if transport in RING_TRANSPORTS or transport in CHAIN_TRANSPORTS or "roce_subnets" in node:
                 for lane, hca in enumerate(hcas):
                     net = _subnet(node.get("roce_subnets", {}).get(hca))
                     if net is None:
@@ -292,8 +301,8 @@ def _cabled_problems(by_rank: dict[int, dict], count: int, transport: str) -> li
                 errors.append(f"{name}: nccl_hcas {problem}")
             elif not set(all_hcas) <= set(extra):
                 errors.append(f"{name}: nccl_hcas must include every routed HCA")
-            elif transport in RING_TRANSPORTS and set(extra) != set(all_hcas):
-                errors.append(f"{name}: a neighbour ring has no spare rail; nccl_hcas must equal the routed HCAs")
+            elif (transport in RING_TRANSPORTS or transport in CHAIN_TRANSPORTS) and set(extra) != set(all_hcas):
+                errors.append(f"{name}: a neighbour ring or chain has no spare rail; nccl_hcas must equal the routed HCAs")
             else:
                 for hca in set(extra) - set(all_hcas):
                     if _subnet(node.get("roce_subnets", {}).get(hca)) is None:
@@ -319,14 +328,15 @@ def _cabled_problems(by_rank: dict[int, dict], count: int, transport: str) -> li
 
 
 def subset(nodes: dict, names: list[str]) -> dict:
-    """A cabled map of just ``names``: a pair or a triangle carved out of a larger map.
+    """A cabled map of just ``names``: a pair, triangle, or 3-node open chain carved out of a larger map.
 
     Ranks follow the order given (the first name is the head); routes, subnets
-    and NCCL devices keep only what reaches the chosen peers. Every pair must
-    share a cable in the source map (two neighbours of a ring, any two or
-    three nodes of a triangle), and the result validates as a direct map
-    (``oneshot-direct`` / ``nccl-direct``), so a ring owner can measure a pair
-    without recabling.
+    and NCCL devices keep only what reaches the chosen peers. When every pair
+    shares a cable (two neighbours of a ring, any two or three nodes of a
+    triangle), the result validates as ``oneshot-direct``. When three nodes
+    form an open chain (0-1 and 1-2 cabled, 0-2 uncabled — three adjacent nodes
+    of a 4-node ring with zero recabling), the result validates as
+    ``oneshot-chain3``.
     """
     if len(names) not in (2, 3):
         raise ValueError("a subset has two or three nodes")
@@ -337,17 +347,28 @@ def subset(nodes: dict, names: list[str]) -> dict:
         raise ValueError("subset needs a cabled map (roce_peer_hcas); a switched map already reaches every peer")
     old_rank = {node["name"]: int(node["rank"]) for node in chosen}
     new_rank = {name: index for index, name in enumerate(names)}
+    # Check whether three chosen nodes form an open chain (0-1, 1-2 cabled; 0-2 uncabled).
+    chain3 = False
+    if len(names) == 3:
+        r0_has_2 = isinstance(chosen[0]["roce_peer_hcas"].get(str(old_rank[names[2]])), list)
+        r2_has_0 = isinstance(chosen[2]["roce_peer_hcas"].get(str(old_rank[names[0]])), list)
+        if not r0_has_2 and not r2_has_0:
+            chain3 = True
     result = []
     for node in chosen:
         routes: dict[str, list[str]] = {}
         subnets: dict[str, str] = {}
+        my_new = new_rank[node["name"]]
         for peer_name in names:
             if peer_name == node["name"]:
+                continue
+            peer_new = new_rank[peer_name]
+            if chain3 and abs(my_new - peer_new) > 1:
                 continue
             route = node["roce_peer_hcas"].get(str(old_rank[peer_name]))
             if not isinstance(route, list) or not route:
                 raise ValueError(f"{node['name']} and {peer_name} share no cable in this map")
-            routes[str(new_rank[peer_name])] = list(route)
+            routes[str(peer_new)] = list(route)
             for hca in route:
                 if hca in node.get("roce_subnets", {}):
                     subnets[hca] = node["roce_subnets"][hca]
@@ -357,13 +378,13 @@ def subset(nodes: dict, names: list[str]) -> dict:
         peer_subnets = {net for peer in chosen if peer is not node for net in peer.get("roce_subnets", {}).values()}
         extra = [hca for hca in node.get("nccl_hcas", []) if hca not in routed
                  and node.get("roce_subnets", {}).get(hca) in peer_subnets]
-        new = {"name": node["name"], "rank": new_rank[node["name"]], "management_ip": node["management_ip"],
-               "head": new_rank[node["name"]] == 0}
+        new = {"name": node["name"], "rank": my_new, "management_ip": node["management_ip"],
+               "head": my_new == 0}
         for key in ("management_interface",):
             if key in node:
                 new[key] = node[key]
         new["roce_peer_hcas"] = dict(sorted(routes.items(), key=lambda item: int(item[0])))
-        if extra:
+        if extra and not chain3:
             new["nccl_hcas"] = routed + extra
             for hca in extra:
                 subnets[hca] = node["roce_subnets"][hca]
@@ -371,9 +392,11 @@ def subset(nodes: dict, names: list[str]) -> dict:
             new["roce_subnets"] = subnets
         result.append(new)
     document = {"schema_version": nodes.get("schema_version", SCHEMA_VERSION), "ssh_user": nodes.get("ssh_user"), "nodes": result}
-    errors = problems(document, "oneshot-direct")
+    target_transport = "oneshot-chain3" if chain3 else "oneshot-direct"
+    errors = problems(document, target_transport)
     if errors:
-        raise ValueError("the subset is not a direct fabric: " + "; ".join(errors))
+        label = "chain3" if chain3 else "direct"
+        raise ValueError(f"the subset is not a {label} fabric: " + "; ".join(errors))
     return document
 
 
@@ -391,9 +414,9 @@ def gid_subnet_problems(node: dict, *args: object) -> list[str]:
 
 
 __all__ = [
-    "CABLED_TRANSPORTS", "DIRECT_TRANSPORTS", "MAX_SWITCHED_NODES", "RING_TRANSPORTS", "ONESHOT_TRANSPORTS",
+    "CABLED_TRANSPORTS", "CHAIN_TRANSPORTS", "DIRECT_TRANSPORTS", "MAX_SWITCHED_NODES", "RING_TRANSPORTS", "ONESHOT_TRANSPORTS",
     "REMOVED_NODE_FIELDS", "SCHEMA_VERSION", "SWITCHED_TRAFFIC_CLASS", "SWITCHED_TRANSPORTS", "TRANSPORTS",
     "VIRTUAL_INTERFACES", "expected_peers", "fabric_kind", "gid_subnet_problems", "head_node", "load",
     "logical_peer_hcas", "mesh_path_specs", "nccl_hcas", "node_by_name", "node_by_rank", "node_hcas",
-    "problems", "roce_topology", "traffic_class", "uses_oneshot",
+    "problems", "roce_topology", "subset", "traffic_class", "uses_oneshot",
 ]

@@ -16,6 +16,15 @@ class GeometryTest(unittest.TestCase):
                         gid_networks=("10.12.1.0/24", "10.12.2.0/24", "10.23.1.0/24", "10.23.2.0/24"),
                         slot_bytes=4096, region_ptr=0, region_bytes=1 << 20)
         self.assertEqual(good.validate(), [])
+        good_chain = Geometry(world_size=3, rank=0, topology="chain3", hca_names=("a", "b"),
+                              peer_hca_indices=((), (0, 1), ()), stripe_count=2,
+                              gid_networks=("10.12.1.0/24", "10.12.2.0/24"),
+                              slot_bytes=4096, region_ptr=0, region_bytes=1 << 20)
+        self.assertEqual(good_chain.validate(), [])
+        bad_chain = Geometry(world_size=4, rank=0, topology="chain3", hca_names=("a",),
+                             peer_hca_indices=((), (0,), (), ()), stripe_count=1,
+                             gid_networks=("10.12.1.0/24",), slot_bytes=4096, region_ptr=0, region_bytes=1 << 20)
+        self.assertTrue(any("three ranks" in p for p in bad_chain.validate()))
         bad = Geometry(world_size=3, rank=5, topology="ring4", hca_names=(), peer_hca_indices=(), stripe_count=1,
                        gid_networks=("10.12.1.4/24",), slot_bytes=100, region_ptr=0, region_bytes=0)
         problems = bad.validate()

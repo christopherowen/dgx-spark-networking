@@ -57,8 +57,10 @@ poll-busy prefill mode (`SPARKNET_ROCE_HOST_WAKE`, `roce_wake_all`,
 (`SPARKNET_ROCE_QP_TIMEOUT`) and optional `SCHED_FIFO` proxy priority
 (`SPARKNET_ROCE_PROXY_RT_PRIO`), opt-in single-lane small-message doorbell mode
 (`ROCE_MODE_SINGLE_LANE`), synchronous host collective helper (`roce_host_op`),
-and standalone C/CUDA headers (`include/sparknet_roce_proxy.h`,
-`include/sparknet_roce_device.cuh`) plus `make lib`.
+standalone C/CUDA headers (`include/sparknet_roce_proxy.h`,
+`include/sparknet_roce_device.cuh`) plus `make lib`, and 3-node open-chain
+(`chain3`, `SPARKNET_TOPOLOGY_CHAIN3 = 3`) host relay through rank 1 in both
+the one-shot proxy and DirectMesh.
 
 Not carried: the relay streaming and progress-window patches (0012 to 0014,
 measured slower), the mesh4 host marker and TC tooling (not recommended),
@@ -74,7 +76,9 @@ NCCL `v2.30.7-1`; the series is spark-ds41f's `nccl-adaptive` series (patch head
 ## Profiles (`sparknet/nccl/profiles.py`)
 
 `tp3-triangle` from spark-ds41f `config/cluster.json` at baseline
-`2026-10-02-karmic-kraken-r5o-64k`; `tp4-ring` from
+`2026-10-02-karmic-kraken-r5o-64k`; `tp3-chain` adapts `tp4-ring`'s
+`NCCL_RUNTIME_CONNECT` and four-channel ring settings for three adjacent nodes
+of a four-node ring (`0 - 1 - 2`); `tp4-ring` from
 `experiments/2026-10-03-balanced-policy/selected.json`; `tp4-ring-nccl-only`
 from `experiments/2026-10-03-collective-serving` (four-channel arm).
 

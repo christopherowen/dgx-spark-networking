@@ -11,10 +11,10 @@
 extern "C" {
 #endif
 
-/* Direct-MR 4-node RoCE mesh with 1-hop direct neighbor RDMA, 2-hop 3-tier
- * cut-through pipelined dual-path relay (64 x 256 KiB staging slots) for
- * switchless tp4-ring (ring4=1), switched K4 direct mode (ring4=0), and an
- * RDMA control broadcast channel (rank 0 -> 1..3).
+/* Direct-MR RoCE mesh with 1-hop direct neighbor RDMA, 2-hop 3-tier
+ * cut-through pipelined relay (64 x 256 KiB staging slots) for
+ * switchless tp4-ring (ring4=1) and tp3-chain (ring4=3), switched/direct mode
+ * (ring4=0), and an RDMA control broadcast channel (rank 0 -> 1..world-1).
  */
 #define SPARKNET_ROCE_MESH_ABI_VERSION 2
 #define SPARKNET_ROCE_MESH_WORLD 4
@@ -59,10 +59,10 @@ uint64_t roce_mesh_blob_bytes(void);
  * gid_networks / gid_prefixes: per-HCA IPv4 subnet filter for RoCE v2 GID lookup
  *   (host byte order network + prefix length; 0/0 matches any single IPv4 RoCE v2 GID).
  * route_hca: flat [world * n_stripes] local HCA index for each peer and rail
- *   (-1 / 0xff for self or ring4 opposite peer). n_stripes is 1 or 2; for
- *   ring4=1 with n_stripes=2 (dual-PCIe-lane ConnectX-7 ports), direct rail 0
- *   and relay hop-1 use lane 0 while direct rail 1 and relay hop-2 use lane 1,
- *   saturating both 100G PCIe lanes (200 Gb/s per neighbor, 400 Gb/s per node).
+ *   (-1 / 0xff for self, ring4 opposite peer, or non-adjacent chain3 end peer).
+ *   n_stripes is 1 or 2; for ring4=1 / ring4=3 with n_stripes=2 (dual-PCIe-lane
+ *   ConnectX-7 ports), direct rail 0 and relay hop-1 use lane 0 while direct
+ *   rail 1 and relay hop-2 use lane 1, saturating both 100G PCIe lanes.
  * out_blob: receives this rank's exchange blob (roce_mesh_blob_bytes() bytes).
  */
 roce_mesh_t *roce_mesh_create(
@@ -96,7 +96,7 @@ roce_mesh_t *roce_mesh_create_from_config(
 /* Connect all QPs from the gathered [world * roce_mesh_blob_bytes()] blobs. */
 int roce_mesh_connect(roce_mesh_t *m, const void *all_blobs, size_t blobs_bytes);
 
-/* Start the 2-hop relay thread (no-op when ring4 == 0). */
+/* Start the 2-hop relay thread (no-op when ring4 == 0, or on chain3 endpoints). */
 int roce_mesh_start(roce_mesh_t *m);
 void roce_mesh_stop(roce_mesh_t *m);
 void roce_mesh_destroy(roce_mesh_t *m);

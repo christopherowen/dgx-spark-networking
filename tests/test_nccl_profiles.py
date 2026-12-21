@@ -44,6 +44,18 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(profiles.problems(env, node_count=3), [])
         self.assertEqual(profiles.required_patches(env), ["0001-ib-cts-nreqs-acquire-fence.patch"])
 
+    def test_tp3_chain_profile_validates(self):
+        env = profiles.environment("tp3-chain")
+        self.assertEqual(env["NCCL_ALGO"], "Ring")
+        self.assertEqual(env["NCCL_RUNTIME_CONNECT"], "1")
+        self.assertEqual(env["NCCL_CUMEM_ENABLE"], "1")
+        self.assertEqual(env["NCCL_MIN_NCHANNELS"], "4")
+        self.assertEqual(env["NCCL_MAX_NCHANNELS"], "4")
+        self.assertEqual(env["SPARKNET_ROCE_ALLGATHER_MAX_BYTES"], "4194304")
+        self.assertEqual(profiles.problems(env, node_count=3), [])
+        self.assertEqual(profiles.problems(env, node_count=3, patched_nccl=False), [])
+        self.assertEqual(profiles.required_patches(env), ["0001-ib-cts-nreqs-acquire-fence.patch"])
+
     def test_nccl_only_profile_carries_no_oneshot_settings(self):
         env = profiles.environment("tp4-ring-nccl-only")
         self.assertFalse(any(k.startswith("SPARKNET_") for k in env))

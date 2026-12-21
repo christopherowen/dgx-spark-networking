@@ -26,14 +26,14 @@ int roce_mesh_failed(const roce_mesh_t *) { return 0; }
 static void test_version_macros() {
     static_assert(SPARKNET_VERSION_MAJOR == 0, "major version");
     static_assert(SPARKNET_VERSION_MINOR == 9, "minor version");
-    static_assert(SPARKNET_VERSION_PATCH == 3, "patch version");
+    static_assert(SPARKNET_VERSION_PATCH == 4, "patch version");
     static_assert(SPARKNET_VERSION_AT_LEAST(0, 8, 0), "version at least 0.8.0");
-    static_assert(SPARKNET_VERSION_AT_LEAST(0, 9, 3), "version at least 0.9.3");
+    static_assert(SPARKNET_VERSION_AT_LEAST(0, 9, 4), "version at least 0.9.4");
     static_assert(!SPARKNET_VERSION_AT_LEAST(0, 10, 0), "not yet 0.10.0");
     static_assert(SPARKNET_ROCE_MESH_ABI_VERSION == 2, "roce mesh abi v2");
     static_assert(SPARKNET_ROCE_MESH_MAX_WORLD == 8, "roce mesh max world 8");
-    assert(std::strcmp(sparknet::version_string(), "0.9.3") == 0);
-    assert(sparknet::version_number() == 903);
+    assert(std::strcmp(sparknet::version_string(), "0.9.4") == 0);
+    assert(sparknet::version_number() == 904);
 }
 
 static void test_cidr_and_topology() {
@@ -54,6 +54,7 @@ static void test_cidr_and_topology() {
     assert(sparknet_parse_topology("switched", &topo) == 0 && topo == SPARKNET_TOPOLOGY_DIRECT);
     assert(sparknet_parse_topology("ring4", &topo) == 0 && topo == SPARKNET_TOPOLOGY_RING4);
     assert(sparknet_parse_topology("mesh4", &topo) == 0 && topo == SPARKNET_TOPOLOGY_MESH4);
+    assert(sparknet_parse_topology("chain3", &topo) == 0 && topo == SPARKNET_TOPOLOGY_CHAIN3);
     assert(sparknet_parse_topology("bogus", &topo) == -1);
 }
 
@@ -119,7 +120,30 @@ static void test_example_maps() {
         assert(cfg.n_stripes() == 2);
     }
 
-    // 4. tp2-direct (2-node direct)
+    // 4. tp3-chain (3-node open chain, auto-detected chain3=3 on all ranks including rank 1)
+    for (int r = 0; r < 3; ++r) {
+        sparknet::RankConfig cfg;
+        std::string err;
+        bool ok = sparknet::RankConfig::from_file(
+            "sparknet/topology/examples/tp3-chain.json", r, cfg, err);
+        assert(ok && err.empty());
+        assert(cfg.world() == 3);
+        assert(cfg.rank() == r);
+        assert(cfg.ring4() == SPARKNET_TOPOLOGY_CHAIN3);
+        assert(cfg.n_stripes() == 2);
+        assert(cfg.n_hca() == (r == 1 ? 4 : 2));
+        if (r == 0) {
+            assert(cfg.route_hca(1, 0) >= 0 && cfg.route_hca(1, 1) >= 0);
+            assert(cfg.route_hca(2, 0) == -1);
+        } else if (r == 1) {
+            assert(cfg.route_hca(0, 0) >= 0 && cfg.route_hca(2, 0) >= 0);
+        } else {
+            assert(cfg.route_hca(1, 0) >= 0 && cfg.route_hca(1, 1) >= 0);
+            assert(cfg.route_hca(0, 0) == -1);
+        }
+    }
+
+    // 5. tp2-direct (2-node direct)
     for (int r = 0; r < 2; ++r) {
         sparknet::RankConfig cfg;
         std::string err;

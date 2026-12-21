@@ -57,6 +57,16 @@ class CliTest(unittest.TestCase):
         self.assertEqual(run("nccl", "validate", "--profile", "switched", "--nodes", "17")[0], 1)
 
     def test_examples_nccl_and_policy(self):
+        code, text = run("topology", "validate", str(EXAMPLES / "tp3-chain.json"), "--transport", "oneshot-chain3")
+        self.assertEqual(code, 0, text)
+        code, text = run("topology", "render", str(EXAMPLES / "tp3-chain.json"), "dgx2", "--transport", "oneshot-chain3", "--profile", "tp3-chain", "--json")
+        self.assertEqual(code, 0, text)
+        chain_env = json.loads(text)
+        self.assertEqual(chain_env["SPARKNET_ROCE_TOPOLOGY"], "chain3")
+        self.assertEqual(chain_env["NCCL_RUNTIME_CONNECT"], "1")
+        code, text = run("topology", "subset", EXAMPLE, "dgx1", "dgx2", "dgx3")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(json.loads(text)["nodes"]), 3)
         code, text = run("topology", "example", "tp4-ring")
         self.assertEqual(code, 0)
         self.assertEqual(len(json.loads(text)["nodes"]), 4)

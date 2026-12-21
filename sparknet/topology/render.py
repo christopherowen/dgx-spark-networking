@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from .nodes import (
+    CHAIN_TRANSPORTS,
     RING_TRANSPORTS,
     SWITCHED_TRANSPORTS,
     logical_peer_hcas,
@@ -89,7 +90,7 @@ def node_environment(
             subnets = {hca: declared[hca] for hca in node_hcas(node, transport) if hca in declared}
             if subnets:
                 put("SUBNETS", json.dumps(subnets, separators=(",", ":")))
-    if transport in RING_TRANSPORTS:
+    if transport in RING_TRANSPORTS or transport in CHAIN_TRANSPORTS:
         env.update(RING_ENV)
     # '=' makes NCCL match device names exactly rather than by prefix.
     env["NCCL_IB_HCA"] = "=" + ",".join(nccl_hcas(node, transport))
@@ -132,12 +133,12 @@ def gid_setting_problems(env: dict[str, str]) -> list[str]:
 def environment_problems(env: dict[str, str], transport: str, node_count: int) -> list[str]:
     """Settings in ``env`` that contradict the transport's fabric policy."""
     errors = gid_setting_problems(env)
-    if transport in RING_TRANSPORTS:
+    if transport in RING_TRANSPORTS or transport in CHAIN_TRANSPORTS:
         for key, value in RING_ENV.items():
             if str(env.get(key)) != value:
                 errors.append(f"{transport} requires {key}={value}")
         channels = [str(env.get(k)) for k in ("NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS")]
-        allowed = ("1", "2", "4", "8") if node_count == 4 else ("1",)
+        allowed = ("1", "2", "4", "8") if node_count in (3, 4) else ("1",)
         if channels[0] not in allowed or channels[0] != channels[1]:
             errors.append(f"{transport} requires matching NCCL_MIN_NCHANNELS and NCCL_MAX_NCHANNELS in {', '.join(allowed)}")
         for key in FORBIDDEN_RING_KEYS:
