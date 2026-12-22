@@ -4095,7 +4095,6 @@ static void *mesh_relay_main(void *arg) {
                 mesh_ensure_relay_affinity(m);
             }
             if ((idle_iters & 63u) == 0u) {
-                int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
                 uint64_t now = idle_now_ns();
                 uint64_t cur_epoch = atomic_load_explicit(&m->mesh_wake_epoch, memory_order_acquire);
                 int op_pending =
@@ -4133,11 +4132,15 @@ static void *mesh_relay_main(void *arg) {
                         idle_since_ns = idle_now_ns();
                         continue;
                     }
+                    /* A neighbor's hop-1 relay descriptor arrives as an RDMA
+                     * write that no local post follows, so nothing wakes a
+                     * relay parked on an untimed futex and a late rank's data
+                     * never reaches the opposite rank (issue #13). The relay
+                     * therefore always uses a bounded wait, host wake or not,
+                     * and rechecks incoming descriptors after it. */
                     if (recheck_pending) {
                         struct timespec ts = {0, (long)(ROCE_POLL_BUSY_SLEEP_US * 1000ull)};
                         futex_wait_private(&m->relay_parked, 1u, &ts);
-                    } else if (host_wake) {
-                        futex_wait_private(&m->relay_parked, 1u, NULL);
                     } else if (max_sleep_us > 0u) {
                         struct timespec ts = {
                             (time_t)(max_sleep_us / 1000000ull),
