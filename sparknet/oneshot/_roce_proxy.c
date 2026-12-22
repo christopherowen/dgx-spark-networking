@@ -4154,7 +4154,13 @@ static void *mesh_relay_main(void *arg) {
                     atomic_store_explicit(&m->relay_parked, 0u, memory_order_release);
                     seen_wake_epoch = atomic_load_explicit(&m->mesh_wake_epoch, memory_order_acquire);
                     idle_iters = 0u;
-                    if (!recheck_pending || seen_wake_epoch != recheck) {
+                    /* Only a local wake starts a new active spin period. A
+                     * bounded wait that merely timed out keeps the expired
+                     * idle budget, so an idle relay parks again instead of
+                     * busy-polling for another idle_spin_ns after every
+                     * timeout. Incoming hop-1 descriptors are rechecked on
+                     * each pass, and forwarding them counts as work. */
+                    if (seen_wake_epoch != recheck) {
                         idle_since_ns = idle_now_ns();
                     }
                 }
