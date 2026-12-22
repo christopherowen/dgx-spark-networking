@@ -4,6 +4,7 @@
  */
 #include "../../sparknet/oneshot/_roce_proxy.c"
 #include <assert.h>
+#include <dirent.h>
 #include <unistd.h>
 
 struct transfer {
@@ -1314,8 +1315,6 @@ static void mesh_run_test(int is_ring4) {
  * untimed futex that only local posts wake, so the late rank's hop-1
  * descriptors (RDMA writes from the neighbor) were never forwarded and the
  * opposite rank never received its halves (issue #13). */
-#include <dirent.h>
-
 /* CPU seconds used by all sparknet-relay threads of this process. */
 static double relay_cpu_seconds(void) {
     DIR *dp = opendir("/proc/self/task");
