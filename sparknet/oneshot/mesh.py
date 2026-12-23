@@ -20,10 +20,22 @@ from torch.distributed import ProcessGroup
 
 from ._proxy import _traffic_class, load as _load_proxy_library
 from .runtime import (
+    DEFAULT_TIMEOUT_MS,
+    ENV_TIMEOUT_MS,
+    _checked_timeout_ms,
+    _env_int,
     _gid_networks,
     _resolve_hca_topology,
     _subnets_from_env,
 )
+
+
+def _resolve_mesh_timeout_ms(timeout_ms: int | None = None) -> int:
+    """Resolve DirectMesh worker timeout from explicit arg or SPARKNET_ROCE_TIMEOUT_MS."""
+
+    if timeout_ms is None:
+        timeout_ms = _env_int(*ENV_TIMEOUT_MS, default=DEFAULT_TIMEOUT_MS)
+    return _checked_timeout_ms(timeout_ms)
 
 ROCE_MESH_MAX_SEGS = 4
 ROCE_MESH_OP_ALLTOALL = 1
@@ -221,7 +233,7 @@ class DirectMesh:
         group: ProcessGroup,
         *,
         slab_bytes: int = 256 * 1024 * 1024,
-        timeout_ms: int = 10_000,
+        timeout_ms: int | None = None,
         device: torch.device | None = None,
     ) -> None:
         self.world_size = dist.get_world_size(group)
@@ -241,7 +253,7 @@ class DirectMesh:
         self.usable_bytes = total_bytes - ctrl_bytes
         self.slab_bytes = total_bytes
         self._ctrl_off = self.usable_bytes
-        self._timeout_ms = int(timeout_ms)
+        self._timeout_ms = _resolve_mesh_timeout_ms(timeout_ms)
         self._mesh = None
         self._host_ptr = ctypes.c_void_p(0)
         self._dev_ptr = ctypes.c_uint64(0)
