@@ -64,5 +64,34 @@ class DirectMeshExportTest(unittest.TestCase):
             self.assertIn(sym, hdr)
 
 
+    def test_direct_mesh_timeout_honors_env_var(self) -> None:
+        import os
+        from unittest import mock
+
+        src = (
+            Path(__file__).resolve().parents[1]
+            / "sparknet"
+            / "oneshot"
+            / "mesh.py"
+        ).read_text()
+        self.assertIn("timeout_ms: int | None = None", src)
+        self.assertIn("_resolve_mesh_timeout_ms(timeout_ms)", src)
+        self.assertIn("ENV_TIMEOUT_MS", src)
+
+        if _HAS_TORCH:
+            from sparknet.oneshot.mesh import _resolve_mesh_timeout_ms
+            from sparknet.oneshot.runtime import DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SPARKNET_ROCE_TIMEOUT_MS", None)
+                self.assertEqual(_resolve_mesh_timeout_ms(None), DEFAULT_TIMEOUT_MS)
+            with mock.patch.dict(os.environ, {"SPARKNET_ROCE_TIMEOUT_MS": "60000"}, clear=False):
+                self.assertEqual(_resolve_mesh_timeout_ms(None), 60_000)
+                self.assertEqual(_resolve_mesh_timeout_ms(25_000), 25_000)
+            for bad in (0, -1, MAX_TIMEOUT_MS + 1):
+                with self.assertRaises(ValueError):
+                    _resolve_mesh_timeout_ms(bad)
+
+
 if __name__ == "__main__":
     unittest.main()
