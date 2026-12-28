@@ -3846,8 +3846,9 @@ static int mesh_place_relay_thread(roce_mesh_t *m) {
         for (long cpu = 0; cpu < CPU_SETSIZE; cpu++) {
             if (mask_test(m->proxy_cpu_mask, cpu)) CPU_SET(cpu, &set);
         }
-        if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) {
-            mesh_set_err(m, "pthread_setaffinity_np(mesh)", errno);
+        int rc = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        if (rc != 0) {
+            mesh_set_err(m, "pthread_setaffinity_np(mesh)", rc);
             return -1;
         }
         int obs = sched_getcpu();
@@ -3907,6 +3908,15 @@ static void *mesh_relay_main(void *arg) {
             uint64_t sh = atomic_load_explicit((_Atomic uint64_t *)&d->seq_head, memory_order_acquire);
             if (sh == rx_seq[s] &&
                 atomic_load_explicit((_Atomic uint64_t *)&d->seq_tail, memory_order_acquire) == rx_seq[s]) {
+                /* Outer-shareable barrier: order hop-1 NIC DMA writes before
+                 * descriptor/payload reads and hop-2 NIC doorbell submission. */
+#if defined(__aarch64__)
+                __asm__ volatile("dmb osh" ::: "memory");
+#elif defined(__x86_64__)
+                __asm__ volatile("lfence" ::: "memory");
+#else
+                __sync_synchronize();
+#endif
                 int out_dir = s;
                 int out_peer = m->dir_peer[out_dir];
                 int out_h = m->dir_hca[out_dir][1];
@@ -3976,6 +3986,13 @@ static void *mesh_relay_main(void *arg) {
             _Atomic uint64_t *tr = (_Atomic uint64_t *)(slot_ptr + ROCE_MESH_CTRL_TRAILER_OFF);
             uint64_t tval = atomic_load_explicit(tr, memory_order_acquire);
             if ((uint32_t)tval == (ctrl_fwd_seq + 1u)) {
+#if defined(__aarch64__)
+                __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+                __asm__ volatile("lfence" ::: "memory");
+#else
+                __sync_synchronize();
+#endif
                 uint32_t plen = (uint32_t)(tval >> 32);
                 if (plen > 0u && plen <= ROCE_MESH_CTRL_MAX_PAYLOAD) {
                     int out_dir = 0; /* CW: Rank 1 -> Rank 2 */
@@ -4591,6 +4608,13 @@ int roce_mesh_try_poll_ctrl_recv(
         }
         return 0;
     }
+#if defined(__aarch64__)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("lfence" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
     uint32_t plen = (uint32_t)(tval >> 32);
     if (plen == 0u || plen > ROCE_MESH_CTRL_MAX_PAYLOAD) {
         snprintf(m->err, sizeof(m->err), "ctrl recv invalid len=%u seq=%u", plen, expected_seq);
@@ -4751,7 +4775,16 @@ static int mesh_wait_flags_eq(
                 break;
             }
         }
-        if (all_ready) return 0;
+        if (all_ready) {
+#if defined(__aarch64__)
+            __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+            __asm__ volatile("lfence" ::: "memory");
+#else
+            __sync_synchronize();
+#endif
+            return 0;
+        }
         if ((++spins & 4095u) == 0u) {
             if (atomic_load_explicit(&m->failed, memory_order_acquire)) return -1;
             if (deadline && idle_now_ns() > deadline) {
@@ -5058,6 +5091,13 @@ static inline int mesh_flags_ge(roce_mesh_t *m, size_t f0, size_t f1, int n_rail
         _Atomic uint64_t *p1 = (_Atomic uint64_t *)((uint8_t *)m->slab_ptr + f1);
         if (atomic_load_explicit(p1, memory_order_acquire) < fval) return 0;
     }
+#if defined(__aarch64__)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("lfence" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
     return 1;
 }
 
