@@ -30,7 +30,7 @@ static void test_version_macros() {
     static_assert(SPARKNET_VERSION_AT_LEAST(0, 8, 0), "version at least 0.8.0");
     static_assert(SPARKNET_VERSION_AT_LEAST(0, 9, 4), "version at least 0.9.4");
     static_assert(!SPARKNET_VERSION_AT_LEAST(0, 10, 0), "not yet 0.10.0");
-    static_assert(SPARKNET_ROCE_MESH_ABI_VERSION == 2, "roce mesh abi v2");
+    static_assert(SPARKNET_ROCE_MESH_ABI_VERSION == 3, "roce mesh abi v3");
     static_assert(SPARKNET_ROCE_MESH_MAX_WORLD == 8, "roce mesh max world 8");
     assert(std::strcmp(sparknet::version_string(), "0.9.4") == 0);
     assert(sparknet::version_number() == 904);

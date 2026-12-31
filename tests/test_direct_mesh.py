@@ -49,7 +49,7 @@ class DirectMeshExportTest(unittest.TestCase):
             / "sparknet_roce_mesh.h"
         ).read_text()
         for sym in (
-            "SPARKNET_ROCE_MESH_ABI_VERSION 2",
+            "SPARKNET_ROCE_MESH_ABI_VERSION 3",
             "SPARKNET_ROCE_MESH_MAX_WORLD 8",
             "roce_mesh_exchange_alltoall",
             "roce_mesh_allgather_ring",

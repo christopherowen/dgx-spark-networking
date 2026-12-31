@@ -494,7 +494,7 @@ class DirectMesh:
         segs: Sequence[tuple[int, int, int, int]],
         stream: torch.cuda.Stream | None = None,
     ) -> Callable[[torch.cuda.Stream | None], None]:
-        """Launch a Zero-SM 3-hop 4-lane ring AllGather on ``stream``.
+        """Launch a Zero-SM two-hop ring AllGather on ``stream``.
 
         Each segment is ``(send_off, recv_off, nbytes, stride)``.
         Returns ``wait(wait_stream=None)`` which blocks ``wait_stream`` in

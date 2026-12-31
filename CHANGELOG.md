@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **DirectMesh all-gather on `ring4` in two hops instead of three.** Every rank sends its
+  whole part to both neighbours, and each neighbour passes one half on to the opposite rank
+  from where it landed. Parts below 1 MiB run freely, parts up to 4 MiB keep both rails in
+  step, and larger ones use a second connection per rail. Large writes start on a 512-byte
+  boundary. On four Sparks (`benchmarks/mesh_ring.c`, host memory): 23 to 25% less time up
+  to 64 KiB per rank, the same from 0.75 to 4 MiB, 10% less at 20 MiB, and no more loss of
+  10 to 14% when a part is not a multiple of 512 bytes. The bytes delivered are the same.
+- `ROCE_MESH_ABI_VERSION` is 3: ranks with the old and the new schedule refuse to connect.
+
 ## 0.8.0 (2026-12-17)
 
 - **Unified C/C++ library surface and binding abstractions (`include/` + `libsparknet_roce`)**:
