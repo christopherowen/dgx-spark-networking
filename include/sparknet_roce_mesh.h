@@ -16,7 +16,7 @@ extern "C" {
  * switchless tp4-ring (ring4=1), switched K4 direct mode (ring4=0), and an
  * RDMA control broadcast channel (rank 0 -> 1..3).
  */
-#define SPARKNET_ROCE_MESH_ABI_VERSION 2
+#define SPARKNET_ROCE_MESH_ABI_VERSION 3
 #define SPARKNET_ROCE_MESH_WORLD 4
 #define SPARKNET_ROCE_MESH_MAX_WORLD 8
 #define SPARKNET_ROCE_MESH_RELAY_SLOTS 64
@@ -168,7 +168,7 @@ uint64_t roce_mesh_stat(const roce_mesh_t *m, int which);
  *   relay (ring4=1) or 1-hop direct dual-rail (ring4=0).
  * roce_mesh_allgather_ring: gathers n_segs (1..SPARKNET_ROCE_MESH_MAX_SEGS)
  *   rank-owned segments at seg[i].send_off + rank * seg[i].stride into all ranks'
- *   seg[i].recv_off + p * seg[i].stride using a 3-hop 4-lane bidirectional ring
+ *   seg[i].recv_off + p * seg[i].stride over both directions of the ring in two hops
  *   (ring4=1, zero relay hops, 1.5 * nbytes/port) or 1-hop dual-rail (ring4=0).
  * flag_off must point to >= 1024 bytes of reserved scratch inside slab_ptr.
  * Returns 0 on success, -1 on error (timeout or verb failure).

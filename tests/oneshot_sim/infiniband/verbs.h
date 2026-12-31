@@ -5,7 +5,8 @@
 enum ibv_mtu { IBV_MTU_4096 = 5 };
 enum { IBV_ACCESS_LOCAL_WRITE=1, IBV_ACCESS_REMOTE_WRITE=2,
        IBV_SEND_INLINE=1, IBV_SEND_SIGNALED=2, IBV_WC_SUCCESS=0,
-       IBV_QPS_INIT=1, IBV_QPS_RTR=2, IBV_QPS_RTS=3, IBV_QPT_RC=1,
+       IBV_WC_WR_FLUSH_ERR=5, IBV_WC_RETRY_EXC_ERR=12, IBV_WC_RNR_RETRY_EXC_ERR=13,
+       IBV_QPS_INIT=1, IBV_QPS_RTR=2, IBV_QPS_RTS=3, IBV_QPS_ERR=6, IBV_QPT_RC=1,
        IBV_PORT_ACTIVE=4, IBV_WR_RDMA_WRITE=1 };
 #define IBV_QP_STATE 1
 #define IBV_QP_AV 2
@@ -33,7 +34,7 @@ struct ibv_mr { uint32_t lkey, rkey; };
 struct ibv_wc { uint64_t wr_id; int status; uint32_t vendor_err; };
 struct ibv_cq { struct ibv_wc entries[1024]; unsigned read, write; };
 struct transfer;
-struct ibv_qp {
+struct ibv_qp { int broken;
     uint32_t qp_num;
     int source, dest, hca;
     struct ibv_cq *cq;
@@ -77,6 +78,7 @@ struct ibv_mr *ibv_reg_mr(struct ibv_pd *, void *, size_t, int);
 struct ibv_cq *ibv_create_cq(struct ibv_context *, int, void *, void *, int);
 struct ibv_qp *ibv_create_qp(struct ibv_pd *, struct ibv_qp_init_attr *);
 int ibv_modify_qp(struct ibv_qp *, struct ibv_qp_attr *, int);
+int ibv_query_qp(struct ibv_qp *, struct ibv_qp_attr *, int, struct ibv_qp_init_attr *);
 int ibv_destroy_qp(struct ibv_qp *);
 int ibv_destroy_cq(struct ibv_cq *);
 int ibv_dereg_mr(struct ibv_mr *);
