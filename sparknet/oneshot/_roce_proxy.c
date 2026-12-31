@@ -3893,6 +3893,21 @@ static void mesh_ensure_relay_affinity(roce_mesh_t *m) {
 #endif
 }
 
+/* The card gave up a write to `peer`. It is that rank that does not answer, unless the card
+ * found the mistake on this side. */
+static void mesh_wc_failed(roce_mesh_t *m, const char *what, const struct ibv_wc *wc, int peer) {
+    if (wc->status == IBV_WC_RETRY_EXC_ERR || wc->status == IBV_WC_RNR_RETRY_EXC_ERR ||
+        wc->status == IBV_WC_WR_FLUSH_ERR) {
+        snprintf(m->err, sizeof(m->err), "rank %d stopped answering (%s WC error %d, %s)",
+                 peer, what, wc->status, ibv_wc_status_str(wc->status));
+        m->blamed_rank_plus1 = (uint64_t)peer + 1u;
+    } else {
+        snprintf(m->err, sizeof(m->err), "%s WC error %d (%s) on the way to rank %d",
+                 what, wc->status, ibv_wc_status_str(wc->status), peer);
+    }
+    atomic_store_explicit(&m->failed, 1, memory_order_release);
+}
+
 static void *mesh_relay_main(void *arg) {
     roce_mesh_t *m = (roce_mesh_t *)arg;
     if (mesh_place_relay_thread(m) != 0) {
@@ -4056,9 +4071,7 @@ static void *mesh_relay_main(void *arg) {
                 }
                 for (int i = 0; i < n; i++) {
                     if (wcs[i].status != IBV_WC_SUCCESS) {
-                        snprintf(m->err, sizeof(m->err), "relay_hop2 WC error %d (%s)",
-                                 wcs[i].status, ibv_wc_status_str(wcs[i].status));
-                        atomic_store_explicit(&m->failed, 1, memory_order_release);
+                        mesh_wc_failed(m, "relay_hop2", &wcs[i], m->dir_peer[s]);
                         return NULL;
                     }
                     if (wcs[i].wr_id != ROCE_MESH_CREDIT_WR_ID &&
@@ -4212,9 +4225,7 @@ static int mesh_drain_hop1_cq(roce_mesh_t *m, int dir) {
     }
     for (int i = 0; i < n; i++) {
         if (wcs[i].status != IBV_WC_SUCCESS) {
-            snprintf(m->err, sizeof(m->err), "relay_hop1 WC error %d (%s)",
-                     wcs[i].status, ibv_wc_status_str(wcs[i].status));
-            atomic_store_explicit(&m->failed, 1, memory_order_release);
+            mesh_wc_failed(m, "relay_hop1", &wcs[i], m->dir_peer[dir]);
             return -1;
         }
         if (wcs[i].wr_id != ROCE_MESH_INTERNAL_WR_ID) {
@@ -4405,7 +4416,7 @@ int roce_mesh_post_direct_write(
     return 0;
 }
 
-static int mesh_poll_cq(roce_mesh_t *m, struct ibv_cq *cq, uint64_t *wr_ids_out, int max_cqes) {
+static int mesh_poll_cq(roce_mesh_t *m, struct ibv_cq *cq, int peer, uint64_t *wr_ids_out, int max_cqes) {
     struct ibv_wc wcs[32];
     int cap = max_cqes < 32 ? max_cqes : 32;
     int n = ibv_poll_cq(cq, cap, wcs);
@@ -4416,9 +4427,7 @@ static int mesh_poll_cq(roce_mesh_t *m, struct ibv_cq *cq, uint64_t *wr_ids_out,
     }
     for (int i = 0; i < n; i++) {
         if (wcs[i].status != IBV_WC_SUCCESS) {
-            snprintf(m->err, sizeof(m->err), "direct WC error %d (%s)",
-                     wcs[i].status, ibv_wc_status_str(wcs[i].status));
-            atomic_store_explicit(&m->failed, 1, memory_order_release);
+            mesh_wc_failed(m, "direct", &wcs[i], peer);
             return -1;
         }
         wr_ids_out[i] = wcs[i].wr_id;
@@ -4453,7 +4462,7 @@ int roce_mesh_poll_direct_send_cq(
     } else {
         cq = m->sw_direct_cq[peer_rank][r];
     }
-    return mesh_poll_cq(m, cq, wr_ids_out, max_cqes);
+    return mesh_poll_cq(m, cq, peer_rank, wr_ids_out, max_cqes);
 }
 
 int roce_mesh_post_ctrl_send(
@@ -4544,9 +4553,11 @@ int roce_mesh_wait_ctrl_send(roce_mesh_t *m, int peer_rank, uint32_t seq, int ti
         return -1;
     }
     struct ibv_cq *cq = NULL;
+    int next = peer_rank; /* on the way there */
     if (m->ring4 == 1) {
         int dir = (peer_rank == 2 || peer_rank == m->dir_peer[0]) ? 0 : 1;
         cq = m->dir_ctrl_cq[dir];
+        next = m->dir_peer[dir];
     } else {
         cq = m->sw_ctrl_cq[peer_rank];
     }
@@ -4567,9 +4578,7 @@ int roce_mesh_wait_ctrl_send(roce_mesh_t *m, int peer_rank, uint32_t seq, int ti
         }
         for (int i = 0; i < n; i++) {
             if (wcs[i].status != IBV_WC_SUCCESS) {
-                snprintf(m->err, sizeof(m->err), "ctrl WC error %d (%s)",
-                         wcs[i].status, ibv_wc_status_str(wcs[i].status));
-                atomic_store_explicit(&m->failed, 1, memory_order_release);
+                mesh_wc_failed(m, "ctrl", &wcs[i], next);
                 return -1;
             }
             int pr = (int)(wcs[i].wr_id >> 32);
@@ -4737,9 +4746,7 @@ static int mesh_drain_direct_cq_exact(
         }
         for (int i = 0; i < n; i++) {
             if (wcs[i].status != IBV_WC_SUCCESS) {
-                snprintf(m->err, sizeof(m->err), "direct WC error %d (%s)",
-                         wcs[i].status, ibv_wc_status_str(wcs[i].status));
-                atomic_store_explicit(&m->failed, 1, memory_order_release);
+                mesh_wc_failed(m, "direct", &wcs[i], peer_rank);
                 return -1;
             }
             got++;
@@ -5096,11 +5103,14 @@ static inline int mesh_post_ag_wave(
     return 0;
 }
 
-/* Waves of a run that have landed here. `dir` is the direction they travel in. */
+/* Waves of a run that have landed here. `dir` is the direction they travel in. A flag of a
+ * later gather says that all of this one had landed before: the neighbour can be done with
+ * this one and begin the next while this rank still looks. */
 static inline size_t mesh_ag_landed(roce_mesh_t *m, size_t flag_off, int run, int dir, int lane, uint64_t seq) {
     _Atomic uint64_t *flag = (_Atomic uint64_t *)((uint8_t *)m->slab_ptr +
                                                   mesh_ag_flag_off(flag_off, run, dir, lane));
     uint64_t v = atomic_load_explicit(flag, memory_order_acquire);
+    if ((v >> 16) > seq) return SIZE_MAX;
     return (v >> 16) == seq ? (size_t)(v & 0xffffu) : 0u;
 }
 
@@ -5176,7 +5186,7 @@ int roce_mesh_allgather_ring(
                 for (int l = 0; l < n_lanes; l++) {
                     if (reaped[dir][l] < posted[dir][l]) {
                         uint64_t ids[16];
-                        int got = mesh_poll_cq(m, m->dir_direct_cq[dir][l], ids, 16);
+                        int got = mesh_poll_cq(m, m->dir_direct_cq[dir][l], m->dir_peer[dir], ids, 16);
                         if (got < 0) return -1;
                         if (got > 0) {
                             reaped[dir][l] += (size_t)got;
@@ -5195,7 +5205,7 @@ int roce_mesh_allgather_ring(
                         progressed = 1;
                     }
                     if (!here[dir][l] && posted[dir][l] == to_post &&
-                        mesh_ag_landed(m, flag_off, ROCE_MESH_AG_RUNS - 1, dir, l, seq) == n_waves) {
+                        mesh_ag_landed(m, flag_off, ROCE_MESH_AG_RUNS - 1, dir, l, seq) >= n_waves) {
                         here[dir][l] = 1;
                         open_lanes--;
                         progressed = 1;

@@ -23,7 +23,8 @@ check: lint test test-c
 simulate:
 	mkdir -p build && $(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
 	  -Iinclude -Itests/oneshot_sim tests/oneshot_sim/simulate.c sparknet/oneshot/_roce_config.c -o build/simulate
-	build/simulate mesh & mesh=$$!; build/simulate oneshot && wait $$mesh
+	build/simulate mesh & mesh=$$!; \
+	  build/simulate oneshot || { failed=$$?; kill $$mesh; wait $$mesh; exit $$failed; }; wait $$mesh
 
 lib:
 	mkdir -p build

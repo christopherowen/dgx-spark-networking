@@ -244,10 +244,15 @@ static void deliver_mesh_desc(struct transfer *t) {
     __atomic_store_n(&dst_d->seq_tail, src_d.seq_tail, __ATOMIC_RELEASE);
 }
 static int dead_rank = -1; /* its card answers nothing, and what is sent to it breaks the connection */
+static int dead_told;      /* and the sender's card reports the write that got no answer */
 static void deliver(struct ibv_qp *q) {
     if (!q || !q->head) return;
     struct transfer *t = q->head;
     if (dead_rank >= 0 && (q->source == dead_rank || q->dest == dead_rank)) {
+        if (dead_told && !q->broken) {
+            assert(q->cq->write - q->cq->read < 1024);
+            q->cq->entries[q->cq->write++ % 1024] = (struct ibv_wc){.wr_id=t->id, .status=IBV_WC_RETRY_EXC_ERR};
+        }
         q->broken = 1;
         return;
     }
@@ -1088,6 +1093,33 @@ static void mesh_gather_test(int is_ring4, uint8_t **slabs, size_t slab_bytes) {
     pthread_join(wire, NULL);
 }
 
+/* A rank that was held up finds the flags of the next gather: its neighbours are done with
+ * this one and use the same flags again. It must end like any other. */
+static void mesh_overtaken_test(int is_ring4, uint8_t **slabs, size_t slab_bytes) {
+    static const uint32_t sizes[] = {64u, 1200000u, 6300000u}; /* free, in step, in waves */
+    const size_t flags = slab_bytes - 65536u;
+    pthread_t wire;
+    if (!is_ring4) return;
+    mesh_prog_ring4 = is_ring4;
+    atomic_store_explicit(&mesh_prog_stop, 0, memory_order_release);
+    assert(pthread_create(&wire, NULL, mesh_progress_thread, NULL) == 0);
+    for (int k = 0; k < 3; k++) {
+        uint64_t seq = 2000u + 2u * (uint64_t)k;
+        roce_mesh_seg_t seg = {0u, 0u, sizes[k], sizes[k]};
+        for (int run = 0; run < ROCE_MESH_AG_RUNS; run++) {
+            for (int dir = 0; dir < 2; dir++) {
+                for (int lane = 0; lane < ROCE_MESH_LANES; lane++) {
+                    __atomic_store_n((uint64_t *)(slabs[0] + mesh_ag_flag_off(flags, run, dir, lane)),
+                                     ((seq + 1u) << 16) | 1u, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        assert(roce_mesh_allgather_ring(mesh_ranks[0], &seg, 1, flags, seq, 5000) == 0);
+    }
+    atomic_store_explicit(&mesh_prog_stop, 1, memory_order_release);
+    pthread_join(wire, NULL);
+}
+
 static double seconds(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1137,7 +1169,7 @@ static void mesh_fault_test(int is_ring4, uint8_t **slabs, int died) {
     dead_rank = -1;
 }
 
-/* fault: 0 none, 1 rank 2 dies, 2 its worker fails */
+/* fault: 0 none, 1 rank 2 dies, 2 its worker fails, 3 it dies and the cards of the others report it */
 static void mesh_run_test(int is_ring4, int fault) {
     mesh_mode = 1;
     const size_t slab_sz = 32u * 1024u * 1024u;
@@ -1247,8 +1279,12 @@ static void mesh_run_test(int is_ring4, int fault) {
         assert(roce_mesh_start(mesh_ranks[r]) == 0);
     }
 
-    if (fault) mesh_fault_test(is_ring4, slabs, fault == 1);
-    else mesh_gather_test(is_ring4, slabs, slab_sz);
+    dead_told = fault == 3;
+    if (fault) mesh_fault_test(is_ring4, slabs, fault != 2);
+    else {
+        mesh_gather_test(is_ring4, slabs, slab_sz);
+        mesh_overtaken_test(is_ring4, slabs, slab_sz);
+    }
 
     /* 1. Exercise direct + 2-hop relay across 0 B, 64 B, 256 B, 64 KiB, and 2.5 MiB (multi-chunk credit wrap). */
     const size_t test_sizes[] = {0u, 64u, 256u, 65536u, 2560u * 1024u};
@@ -1431,7 +1467,7 @@ static void mesh_run_test(int is_ring4, int fault) {
 int main(int argc, char **argv) {
     int all = argc < 2;
     if (all || strcmp(argv[1], "mesh") == 0) {
-        for (int fault = 0; fault <= 2; fault++) {
+        for (int fault = 0; fault <= 3; fault++) {
             mesh_run_test(1, fault);
             mesh_run_test(0, fault);
         }
