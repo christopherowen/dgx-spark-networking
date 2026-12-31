@@ -115,7 +115,9 @@ static int run(int kind, const roce_mesh_seg_t *segs, int n) {
     atomic_store_explicit((_Atomic uint64_t *)(slab + roce_mesh_worker_doorbell_off(ctrl_off, slot)), seq,
                           memory_order_release);
     _Atomic uint64_t *done = (_Atomic uint64_t *)(slab + roce_mesh_worker_done_off(ctrl_off, slot));
-    while ((int64_t)(atomic_load_explicit(done, memory_order_acquire) - seq) < 0) {}
+    while ((int64_t)(atomic_load_explicit(done, memory_order_acquire) - seq) < 0) {
+        if (roce_mesh_failed(mesh)) return -1; /* a worker that cannot even start says nothing else */
+    }
     return roce_mesh_failed(mesh) ? -1 : 0;
 }
 
@@ -134,11 +136,17 @@ static void time_sizes(int rounds, int given, char **bytes) {
     size_t sizes[SIZES] = {1u << 10, 4u << 10, 16u << 10, 64u << 10, 256u << 10,
                            1u << 20, 4u << 20, 12u << 20, 24u << 20};
     int n_sizes = 9;
+    size_t largest = (DATA_BYTES / 2u) / (size_t)world; /* every rank's part fits behind the sent ones */
+    if (largest > (24u << 20)) largest = 24u << 20;
+    while (n_sizes > 1 && sizes[n_sizes - 1] > largest) n_sizes--;
     if (given > SIZES) given = SIZES;
     if (given > 0) n_sizes = given;
     for (int i = 0; i < given; i++) {
         sizes[i] = (size_t)strtoull(bytes[i], NULL, 0);
-        if (sizes[i] < 64u || sizes[i] > (24u << 20)) die("BYTES must be 64 to 25165824");
+        if (sizes[i] < 64u || sizes[i] > largest) {
+            fprintf(stderr, "BYTES must be 64 to %zu with %d ranks\n", largest, world);
+            exit(2);
+        }
     }
     static const char *const name[] = {"", "exchange", "all-gather"};
     static float took[MOST], all[MAX_WORLD * MOST], slowest[2][SIZES][16 * MOST];
@@ -278,13 +286,18 @@ int main(int argc, char **argv) {
         return 1;
     }
     world = cfg.world;
+    int mode = strcmp(argv[5], "time") == 0 ? 0 : strcmp(argv[5], "check") == 0 ? 1 : strcmp(argv[5], "die") == 0 ? 2 : -1;
+    if (mode < 0 || (mode == 2 && (argc < 7 || argv[6][0] < '0' || argv[6][0] > '9' || atoi(argv[6]) >= world))) {
+        fprintf(stderr, "time [ROUNDS [BYTES ...]], check [CALLS] or die RANK [TIMEOUT_MS] with a RANK below %d\n", world);
+        return 2;
+    }
     ctrl_off = DATA_BYTES + 65536u;
     size_t bytes = (ctrl_off + roce_mesh_worker_ctrl_bytes() + 65535u) & ~(size_t)65535u;
     slab = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     if (slab == MAP_FAILED) die("mmap");
     meet(argv[3], atoi(argv[4]));
 
-    int timeout_ms = strcmp(argv[5], "die") == 0 && argc > 7 ? atoi(argv[7]) : 10000;
+    int timeout_ms = mode == 2 && argc > 7 ? atoi(argv[7]) : 10000;
     size_t blob_bytes = (size_t)roce_mesh_blob_bytes();
     void *blob = calloc(1, blob_bytes), *blobs = calloc((size_t)world, blob_bytes);
     if (!blob || !blobs) die("calloc");
@@ -301,9 +314,9 @@ int main(int argc, char **argv) {
 
     int number = argc > 6 ? atoi(argv[6]) : 0;
     long wrong = 0;
-    if (strcmp(argv[5], "time") == 0) {
+    if (mode == 0) {
         time_sizes(number > 0 ? number : 4, argc - 7, argv + 7);
-    } else if (strcmp(argv[5], "check") == 0) {
+    } else if (mode == 1) {
         wrong = check(number > 0 ? number : 300);
         printf("rank %d: %ld wrong bytes\n", rank, wrong);
     } else {

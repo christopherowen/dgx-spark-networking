@@ -11,6 +11,6 @@ owned cluster window with serving stopped.
 `mesh_ring.c` times DirectMesh's all-gather and exchange between real Sparks without a
 GPU, checks every byte that arrives, and shows how long the others take to notice a rank
 that died. Build it with
-`cc -O2 -std=gnu11 -Iinclude benchmarks/mesh_ring.c sparknet/oneshot/_roce_proxy.c
-sparknet/oneshot/_roce_config.c -libverbs -lpthread -o build/mesh_ring` and start it on
+`mkdir -p build && cc -O2 -std=gnu11 -Iinclude benchmarks/mesh_ring.c
+sparknet/oneshot/_roce_proxy.c sparknet/oneshot/_roce_config.c -libverbs -lpthread -o build/mesh_ring` and start it on
 every node; the head of the file says how.
