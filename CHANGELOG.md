@@ -9,6 +9,10 @@
   boundary. On four Sparks (`benchmarks/mesh_ring.c`, host memory): 23 to 25% less time up
   to 64 KiB per rank, the same from 0.75 to 4 MiB, 10% less at 20 MiB, and no more loss of
   10 to 14% when a part is not a multiple of 512 bytes. The bytes delivered are the same.
+- **One failed rank ends DirectMesh on all of them.** A rank whose worker fails tells its
+  neighbours, who pass it on, and a wait that gets long probes its neighbours, because the
+  card of a rank that died says nothing by itself. The others stop with that rank's number
+  after about 4 s on four Sparks. Before, they waited out the full timeout.
 - `ROCE_MESH_ABI_VERSION` is 3: ranks with the old and the new schedule refuse to connect.
 
 ## 0.8.0 (2026-12-17)
