@@ -58,6 +58,9 @@
 #include <sys/prctl.h>
 #endif
 #include <time.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #ifdef __linux__
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -1935,6 +1938,56 @@ static uint64_t idle_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+// Optional low-power idle polls (SPARKNET_ROCE_IDLE_WFET_NS, default 0 = off).
+// The proxy and relay loops poll flat out for as long as ops are flowing, which
+// holds one core per thread at full power even when the doorbells are far
+// apart.  On an ARMv8.7 CPU with FEAT_WFxT (GB10), a value of N makes each loop
+// wait in WFET for at most N ns once per 64 empty polls, before it looks at
+// the clock.  The core is clock-gated for that time.  Timing only: the loops
+// already tolerate being away (they nanosleep when idle), and the wait ends at
+// its deadline whatever happens.  Returns counter ticks; 0 when off, when the
+// value does not parse, or when the CPU lacks WFET.
+#define ROCE_IDLE_WFET_MAX_NS 100000ull
+static uint64_t configured_idle_wfet_ticks(void) {
+#if defined(__aarch64__) && defined(__linux__)
+    const char *raw = getenv("SPARKNET_ROCE_IDLE_WFET_NS");
+    if (raw == NULL || raw[0] == '\0') {
+        return 0u;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long long val = strtoull(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || val == 0u) {
+        return 0u;
+    }
+    if (val > ROCE_IDLE_WFET_MAX_NS) {
+        val = ROCE_IDLE_WFET_MAX_NS;
+    }
+    if ((getauxval(AT_HWCAP2) & (1ul << 31)) == 0u) {  // HWCAP2_WFXT
+        return 0u;
+    }
+    uint64_t frq = 0u;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    uint64_t ticks = (uint64_t)val * frq / 1000000000ull;
+    return ticks ? ticks : 1u;
+#else
+    return 0u;
+#endif
+}
+
+static inline void idle_wfet_wait(uint64_t ticks) {
+#if defined(__aarch64__) && defined(__linux__)
+    if (ticks != 0u) {
+        uint64_t now;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+        const uint64_t deadline = now + ticks;
+        __asm__ volatile("mov x9, %0\n\t.inst 0xd5031009" : : "r"(deadline) : "x9");  // wfet x9
+    }
+#else
+    (void)ticks;
+#endif
+}
+
 static uint64_t configured_idle_sleep_us(void) {
     const char *raw = getenv("SPARKNET_ROCE_IDLE_SLEEP_US");
     if (raw == NULL || raw[0] == '\0') {
@@ -1986,6 +2039,7 @@ static void *proxy_main(void *arg) {
     uint64_t idle_since_ns = 0;
     const uint64_t max_sleep_us = configured_idle_sleep_us();
     const uint64_t idle_spin_ns = configured_idle_spin_ns();
+    const uint64_t idle_wfet_ticks = configured_idle_wfet_ticks();
     init_host_wake_env();
     atomic_uint *parked = (c->parked_slot >= 0) ? &g_parked_words[c->parked_slot] : NULL;
     uint64_t seen_wake_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
@@ -2002,6 +2056,7 @@ static void *proxy_main(void *arg) {
                 }
                 int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
                 if (max_sleep_us > 0 || host_wake) {
+                    idle_wfet_wait(idle_wfet_ticks);
                     uint64_t now = idle_now_ns();
                     uint64_t cur_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
                     int spin_busy = atomic_load_explicit(&g_host_busy, memory_order_acquire) > 0;
@@ -2981,6 +3036,7 @@ static void *p2p_proxy_main(void *arg) {
     uint64_t idle_since_ns = 0;
     const uint64_t max_sleep_us = configured_idle_sleep_us();
     const uint64_t idle_spin_ns = configured_idle_spin_ns();
+    const uint64_t idle_wfet_ticks = configured_idle_wfet_ticks();
     init_host_wake_env();
     atomic_uint *parked = (c->parked_slot >= 0) ? &g_parked_words[c->parked_slot] : NULL;
     uint64_t seen_wake_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
@@ -3047,6 +3103,7 @@ static void *p2p_proxy_main(void *arg) {
                 }
                 int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
                 if (max_sleep_us > 0 || host_wake) {
+                    idle_wfet_wait(idle_wfet_ticks);
                     uint64_t now = idle_now_ns();
                     uint64_t cur_epoch = atomic_load_explicit(&g_wake_epoch, memory_order_acquire);
                     int spin_busy = atomic_load_explicit(&g_host_busy, memory_order_acquire) > 0;
@@ -3891,6 +3948,7 @@ static void *mesh_relay_main(void *arg) {
     uint64_t idle_spin_ns = configured_idle_spin_ns();
     if (60ull * 1000000ull > idle_spin_ns) idle_spin_ns = 60ull * 1000000ull;
     uint64_t max_sleep_us = configured_idle_sleep_us();
+    const uint64_t idle_wfet_ticks = configured_idle_wfet_ticks();
     init_host_wake_env();
     uint64_t seen_wake_epoch = atomic_load_explicit(&m->mesh_wake_epoch, memory_order_acquire);
     uint64_t idle_since_ns = 0u;
@@ -4096,6 +4154,7 @@ static void *mesh_relay_main(void *arg) {
             }
             if ((idle_iters & 63u) == 0u) {
                 int host_wake = atomic_load_explicit(&g_host_wake, memory_order_relaxed);
+                idle_wfet_wait(idle_wfet_ticks);
                 uint64_t now = idle_now_ns();
                 uint64_t cur_epoch = atomic_load_explicit(&m->mesh_wake_epoch, memory_order_acquire);
                 int op_pending =
